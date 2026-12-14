@@ -16,7 +16,7 @@ export interface TmuxPane {
 export type TmuxInspectResult =
   | { status: 'live'; pane: TmuxPane }
   | { status: 'dead'; pane: TmuxPane }
-  | { status: 'missing' }
+  | { status: 'missing'; confirmed?: boolean }
   | { status: 'unavailable'; error: unknown };
 
 export interface TmuxSessionMetadata {

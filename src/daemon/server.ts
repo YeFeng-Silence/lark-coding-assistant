@@ -1,3 +1,4 @@
+import { loginAgent } from './autostart.js';
 import { launchMaintenance, readUpdateStatus } from '../update/manager.js';
 import { appendFile, chmod, open, readFile, rm } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
@@ -217,7 +218,11 @@ export class AssistantDaemon {
   private async dispatch(request: DaemonRequest): Promise<DaemonResult> {
     switch (request.method) {
       case 'maintenanceComplete':
-        if (this.state.boundChatId) await this.gateway?.sendText(this.state.boundChatId, request.message);
+        if (this.state.boundChatId && this.gateway) {
+          // The first upgrade may still be driven by a pre-autostart worker.
+          const notice = await loginAgent(this.paths)?.takeNotice();
+          await this.gateway.sendText(this.state.boundChatId, request.message + (notice || ''));
+        }
         return { ok: true };
       case 'ping': return { ok: true, value: { version: this.appVersion, pid: process.pid } };
       case 'shutdown': {

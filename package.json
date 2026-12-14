@@ -1,6 +1,6 @@
 {
   "name": "lark-coding-assistant",
-  "version": "0.2.15",
+  "version": "0.2.16",
   "description": "Control local coding-agent CLI sessions from Feishu or Lark",
   "type": "module",
   "bin": {
@@ -16,6 +16,7 @@
   ],
   "scripts": {
     "build": "tsup",
+    "postinstall": "node bin/postinstall.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "dev": "tsx src/cli.ts",

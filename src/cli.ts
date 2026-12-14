@@ -1,3 +1,4 @@
+import { loginAgent } from './daemon/autostart.js';
 import { waitForMaintenance } from './update/wait.js';
 import { launchMaintenance, readUpdateStatus } from './update/manager.js';
 import { randomBytes } from 'node:crypto';
@@ -31,6 +32,7 @@ import { normalizeWorkspaceRoots } from './workspace/path.js';
 const program = new Command();
 const paths = resolveAppPaths();
 const store = new AppStore(paths);
+const login = loginAgent(paths);
 const packageInfo = JSON.parse(
   await readFile(new URL('../package.json', import.meta.url), 'utf8'),
 ) as { version: string };
@@ -69,12 +71,25 @@ daemonCommand.command('start').description('Start the bridge daemon').action(run
 daemonCommand.command('stop').description('Stop the bridge daemon without stopping coding-agent sessions').action(runDaemonStop);
 daemonCommand.command('restart').description('Restart the bridge daemon without stopping coding-agent sessions').action(runDaemonRestart);
 daemonCommand.command('status').description('Show bridge daemon status and version').action(runDaemonStatus);
+const autostart = daemonCommand.command('autostart').description('Manage macOS login startup');
+for (const action of ['enable', 'disable', 'status'] as const) {
+  autostart.command(action).action(async () => {
+    if (!login) {
+      console.error('登录自动启动仅支持 macOS 普通用户的 npm 全局安装和默认数据目录。');
+      process.exitCode = 1;
+      return;
+    }
+    console.log(await login.configure(action) || '已配置登录自动启动。');
+  });
+}
 const workspaceCommand = program.command('workspace').description('Manage project workspace roots');
 workspaceCommand.command('add').argument('<path>', 'Workspace root path').description('Add a workspace root').action(runWorkspaceAdd);
 workspaceCommand.command('list').description('List workspace roots').action(runWorkspaceList);
 workspaceCommand.command('remove').argument('<path>', 'Workspace root path').description('Remove a workspace root').action(runWorkspaceRemove);
 
 try {
+  const notice = process.argv[2] === 'init' ? await login?.updateNotice() : await login?.takeNotice();
+  if (notice) console.error(notice);
   await program.parseAsync();
 } catch (error) {
   const cliError = withCliOperation(error, commandOperation(process.argv));

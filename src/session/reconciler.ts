@@ -84,7 +84,7 @@ export class SessionReconciler {
       }
       const misses = (this.misses.get(id) ?? 0) + 1;
       this.misses.set(id, misses);
-      if (misses < this.missingThreshold) continue;
+      if (!result.confirmed && misses < this.missingThreshold) continue;
       removedSessions.push({ session });
       if (session.startupRecovery) {
         sessions[id] = { ...session, startupRecovery: { ...session.startupRecovery, phase: 'interrupted' }, updatedAt: Date.now() };
@@ -115,10 +115,16 @@ export class SessionReconciler {
 
   private async confirm(session: ManagedSession, signal?: AbortSignal): Promise<TmuxInspectResult> {
     const direct = await this.tmux.inspectStatus(session.paneId, signal);
-    if (direct.status === 'live' || direct.status === 'unavailable') return direct;
+    if (direct.status === 'unavailable') return direct;
+    // Pane IDs restart at %0 with every tmux server. Never adopt or kill
+    // another session solely because it inherited a stored ID.
+    const reused = direct.status !== 'missing' && direct.pane.sessionName !== session.sessionName;
+    if (direct.status === 'live' && !reused) return direct;
     const byName = await this.tmux.inspectSession(session.sessionName, signal);
-    if (byName.status === 'live' || byName.status === 'unavailable') return byName;
-    return byName.status === 'dead' ? byName : direct;
+    if (byName.status !== 'missing') return byName;
+    if (reused) return { status: 'missing', confirmed: true };
+    if (direct.status === 'dead') return direct;
+    return byName;
   }
 
   private async discover(sessions: Record<string, ManagedSession>, signal?: AbortSignal): Promise<boolean> {

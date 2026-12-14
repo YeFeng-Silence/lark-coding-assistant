@@ -15,7 +15,7 @@ describe('SessionReconciler', () => {
     const livePane = pane(previous.sessionName, previous.paneId, agent);
     const dead = { ...pane(pending.sessionName, pending.paneId, agent), dead: true, exitStatus: 7 };
     tmux.inspectStatus = async (id) => id === pending.paneId ? { status: 'dead', pane: dead }
-      : { status: 'live', pane: { ...livePane, paneId: id ?? '%2' } };
+      : { status: 'live', pane: { ...livePane, sessionName: id === first.paneId ? first.sessionName : previous.sessionName, paneId: id ?? '%2' } };
     tmux.inspectSession = async () => ({ status: 'dead', pane: dead });
     const result = await new SessionReconciler(tmux).reconcile({
       schemaVersion: 2, sessions: { first, previous, pending }, updatedAt: 1,
@@ -57,6 +57,23 @@ describe('SessionReconciler', () => {
     });
     const result = await new SessionReconciler(tmux).reconcile({ schemaVersion: 2, sessions: {}, updatedAt: 1 }, true);
     expect(result.state.sessions?.docs?.startupRecovery).toEqual(startupRecovery);
+  });
+
+  it.each(['live', 'dead'] as const)('does not adopt or kill a reused %s pane after reboot', async status => {
+    const tmux = new FakeTmux();
+    tmux.inspectResult = { status, pane: { ...pane('unrelated', '%2', 'bash'), dead: status === 'dead' } };
+    tmux.sessionResult = { status: 'missing' };
+    const result = await new SessionReconciler(tmux).reconcile(stateWith(session('old', 'codex')), true);
+    expect(result.liveSessions).toEqual([]);
+    expect(result.state.activeSessionId).toBeUndefined();
+    expect(tmux.killed).toEqual([]);
+  });
+
+  it('repairs a reused pane ID by looking up the original session name', async () => {
+    const tmux = new FakeTmux();
+    tmux.sessionResult = { status: 'live', pane: pane('lark-coding-assistant-old', '%9', 'codex') };
+    const result = await new SessionReconciler(tmux).reconcile(stateWith(session('old', 'codex')));
+    expect(result.state.sessions?.old?.paneId).toBe('%9');
   });
 
   it('keeps state on transient tmux failures', async () => {
