@@ -1,3 +1,4 @@
+import { loginAgent } from '../../src/daemon/autostart.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,6 +7,7 @@ import { resolveAppPaths } from '../../src/core/paths.js';
 import { performMaintenance, readUpdateStatus, compareVersions } from '../../src/update/manager.js';
 import { runFile } from '../../src/platform/process.js';
 import { daemonInfo, startDaemonProcess, stopDaemonProcess } from '../../src/daemon/lifecycle.js';
+vi.mock('../../src/daemon/autostart.js', () => ({ loginAgent: vi.fn() }));
 vi.mock('../../src/platform/process.js', () => ({ runFile: vi.fn() }));
 vi.mock('../../src/daemon/lifecycle.js', () => ({ daemonInfo: vi.fn(), startDaemonProcess: vi.fn(), stopDaemonProcess: vi.fn() }));
 vi.mock('../../src/daemon/client.js', () => ({ requestDaemon: vi.fn() }));
@@ -29,6 +31,15 @@ beforeEach(async () => {
 });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 describe('package maintenance', () => {
+  it.each(['0.2.10', '0.2.11'])('includes the login notice in update results from %s', async version => {
+    await writeFile(join(pkg, 'package.json'), JSON.stringify({ version }));
+    const updateNotice = vi.fn().mockResolvedValue('已配置登录自动启动。');
+    vi.mocked(loginAgent, { partial: true }).mockReturnValue({ updateNotice });
+    await performMaintenance(resolveAppPaths(root), pkg, 'update');
+    expect(updateNotice).toHaveBeenCalledOnce();
+    expect((await readUpdateStatus(resolveAppPaths(root)))?.message).toContain('已配置登录自动启动');
+  });
+
   it('installs before stopping the old daemon, then starts the installed version', async () => {
     await performMaintenance(resolveAppPaths(root), pkg, 'update');
     expect((await readUpdateStatus(resolveAppPaths(root)))?.phase).toBe('success');

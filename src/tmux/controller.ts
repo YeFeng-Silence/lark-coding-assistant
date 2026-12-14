@@ -97,7 +97,7 @@ export class TmuxController {
       if (!pane) return { status: 'unavailable', error: new Error('invalid tmux pane response') };
       return pane.dead ? { status: 'dead', pane } : { status: 'live', pane };
     } catch (error) {
-      return tmuxTargetMissing(error) ? { status: 'missing' } : { status: 'unavailable', error };
+      return inspectError(error);
     }
   }
 
@@ -107,12 +107,15 @@ export class TmuxController {
       if (!pane) return { status: 'missing' };
       return pane.dead ? { status: 'dead', pane } : { status: 'live', pane };
     } catch (error) {
-      return tmuxTargetMissing(error) ? { status: 'missing' } : { status: 'unavailable', error };
+      return inspectError(error);
     }
   }
 
   async listSessions(prefix: string, signal?: AbortSignal): Promise<TmuxPane[]> {
-    const { stdout } = await runFile(this.binary, ['list-panes', '-a', '-F', PANE_FORMAT], { signal });
+    const { stdout } = await runFile(this.binary, ['list-panes', '-a', '-F', PANE_FORMAT], { signal }).catch(error => {
+      if (serverMissing(error)) return { stdout: '' };
+      throw error;
+    });
     return stdout.split('\n')
       .map(parsePane)
       .filter((pane): pane is TmuxPane => Boolean(pane?.sessionName.startsWith(prefix)));
@@ -232,8 +235,20 @@ function parsePane(line: string): TmuxPane | undefined {
   };
 }
 
-function tmuxTargetMissing(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
+function diagnostic(error: unknown): string {
   const stderr = error && typeof error === 'object' && 'stderr' in error ? String(error.stderr) : '';
-  return /can't find (?:pane|session|window)|no such (?:pane|session|window)|(?:pane|session|window) not found|no server running/i.test(`${message}\n${stderr}`);
+  return stderr || (error instanceof Error ? error.message : String(error));
+}
+
+function serverMissing(error: unknown): boolean {
+  return /no server running|error connecting to [^\n]+ \(No such file or directory\)/i.test(diagnostic(error));
+}
+
+function tmuxTargetMissing(error: unknown): boolean {
+  return serverMissing(error) || /can't find (?:pane|session|window)|no such (?:pane|session|window)|(?:pane|session|window) not found/i.test(diagnostic(error));
+}
+
+function inspectError(error: unknown): TmuxInspectResult {
+  if (serverMissing(error)) return { status: 'missing', confirmed: true };
+  return tmuxTargetMissing(error) ? { status: 'missing' } : { status: 'unavailable', error };
 }

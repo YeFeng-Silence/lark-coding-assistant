@@ -1,3 +1,4 @@
+import { loginAgent } from '../daemon/autostart.js';
 import { copyFile, mkdir, open, readFile, rename, rm, realpath, lstat, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
@@ -52,6 +53,10 @@ export async function launchMaintenance(paths: AppPaths, action: 'update' | 'res
 
 export async function performMaintenance(paths: AppPaths, packageRoot: string, action: 'update' | 'restart'): Promise<void> {
   const set = (phase: string, message: string) => writeUpdateStatus(paths, { phase, message, updatedAt: Date.now(), pid: process.pid });
+  const success = async (message: string) => {
+    const notice = action === 'update' ? await loginAgent(paths, packageRoot)?.updateNotice() : '';
+    await set('success', message + (notice || ''));
+  };
   const entry = join(packageRoot, 'dist', 'daemon-entry.js');
   const previous = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8')).version as string;
   let attemptedInstall = false;
@@ -67,7 +72,7 @@ export async function performMaintenance(paths: AppPaths, packageRoot: string, a
       }
       const latest = JSON.parse((await runFile('npm', ['view', 'lark-coding-assistant', 'version', '--json', '--registry=' + registry], { timeoutMs: 30_000 })).stdout) as string;
       if (!/^\d+\.\d+\.\d+$/.test(latest)) throw new Error('npm 返回了无效的稳定版本号');
-      if (compareVersions(latest, previous) <= 0) { await set('success', `已是最新版本 ${previous}，无需重启。`); return; }
+      if (compareVersions(latest, previous) <= 0) { await success(`已是最新版本 ${previous}，无需重启。`); return; }
       await set('installing', `正在安装 ${latest}，当前 daemon 继续运行`);
       attemptedInstall = true;
       await runFile('npm', ['install', '-g', 'lark-coding-assistant@' + latest, '--registry=' + registry], { timeoutMs: 300_000 });
@@ -77,7 +82,7 @@ export async function performMaintenance(paths: AppPaths, packageRoot: string, a
     const info = await startDaemonProcess(paths, entry, 15_000);
     const target = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8')).version;
     if (info.version !== target) throw new Error('重启后的 daemon 版本不符合预期');
-    await set('success', `daemon ${info.version} 已启动，现有会话已保留。`);
+    await success(`daemon ${info.version} 已启动，现有会话已保留。`);
   } catch (error) {
     let recovery = '';
     if (attemptedInstall) {

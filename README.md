@@ -45,6 +45,18 @@ npm install -g lark-coding-assistant@latest && lca init
 
 初始化向导会选择飞书或 Lark、可选配置 workspace，并展示 PersonalAgent 注册二维码。保持命令运行，在有效期内完成扫码、应用选择、权限、事件和卡片回调；终端显示配置已保存即完成。配置保存在 `~/.lark-coding-assistant`，App Secret 仅写入权限为 `0600` 的本机 `secrets.json`。下文统一使用短命令 `lca`。
 
+### macOS 登录自动启动
+
+普通用户通过 npm 全局安装或升级时，LCA 会检查并配置当前用户的登录启动项。npm 默认隐藏安装脚本输出，配置结果会在下次运行 `lca` 时提示。`lca init` 和 `lca update`（包括飞书 `/update`）也会检查配置。源码、npm link、root 和自定义数据目录不自动配置。
+
+完成初始化后，下次登录 macOS 会启动 daemon 并连接飞书。手动停止 daemon 后本次登录不会自动重启。机器重启后，已结束的终端会话会从 `/sessions` 移除，需要时可新建或 Resume。
+
+```bash
+lca daemon autostart status    # 查看登录启动配置
+lca daemon autostart disable   # 关闭，后续升级保留该选择
+lca daemon autostart enable    # 重新启用
+```
+
 ## 快速开始
 
 默认启动 codex，并立即 attach：
@@ -255,6 +267,7 @@ lca daemon restart
 卸载：
 
 ```bash
+lca daemon autostart disable  # macOS 卸载前移除登录启动项
 npm uninstall -g lark-coding-assistant
 ```
 
