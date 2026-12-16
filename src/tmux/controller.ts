@@ -142,6 +142,29 @@ export class TmuxController {
   }
 
   async readMetadata(sessionName: string, signal?: AbortSignal): Promise<TmuxSessionMetadata | undefined> {
+    const format = Object.values(METADATA_OPTIONS).map((option) => `#{${option}}`).join('\u001f');
+    const batched = await runFile(
+      this.binary,
+      ['display-message', '-p', '-t', sessionName, format],
+      { signal },
+    ).catch(() => undefined);
+    if (batched) {
+      const fields = batched.stdout.replace(/\r?\n$/, '').split('\u001f');
+      if (fields.length === Object.keys(METADATA_OPTIONS).length) {
+        const [managed, sessionId, agent, cwd, agentVersion, agentSessionId, startupRecovery] = fields;
+        if (managed !== '1' || !sessionId || !cwd || !agentVersion
+          || (agent !== 'codex' && agent !== 'traex' && agent !== 'claude')) return undefined;
+        return {
+          managed: true,
+          sessionId,
+          agent,
+          cwd,
+          agentVersion,
+          agentSessionId: agentSessionId || undefined,
+          startupRecovery: parseStartupRecovery(startupRecovery),
+        };
+      }
+    }
     const values: Partial<Record<keyof typeof METADATA_OPTIONS, string>> = {};
     for (const [key, option] of Object.entries(METADATA_OPTIONS) as [keyof typeof METADATA_OPTIONS, string][]) {
       const result = await runFile(this.binary, ['show-options', '-t', sessionName, '-v', option], { signal }).catch(() => undefined);

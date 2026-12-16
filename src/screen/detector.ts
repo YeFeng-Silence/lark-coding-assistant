@@ -15,6 +15,8 @@ export interface ScreenDetection {
   actions: ScreenAction[];
   interaction?: import('./interaction-types.js').ChoiceInteraction;
   hasDraftInput: boolean;
+  /** False when the screen is a known non-task overlay that should not trigger an automatic manual-control card. */
+  autoManual?: boolean;
 }
 
 export function detectCodexScreen(raw: string, paneAlive = true, cursor?: { x: number; y: number }): ScreenDetection {
@@ -100,10 +102,19 @@ function detectAgentScreen(
 
   if (runningEvidence.length > 0) return result('running', 0.75, normalized, fingerprint, runningEvidence);
 
+  if (options.dialect.id === 'traex' && isTraexKnownOverlay(tail, bottomTail)) {
+    return { ...result('unknown', 0.2, normalized, fingerprint, ['traex-select-overlay']), autoManual: false };
+  }
+
   if (options.brandPattern.test(tail)) {
     return result('starting', 0.55, normalized, fingerprint, [options.brandEvidence]);
   }
   return result('unknown', 0.2, normalized, fingerprint, []);
+}
+
+function isTraexKnownOverlay(tail: string, bottomTail: string): boolean {
+  return /Select Model/i.test(tail)
+    && /enter\s+confirm\s*\|\s*esc\s+go\s+back/i.test(bottomTail);
 }
 
 function cursorIsAtPromptStart(rawLine: string, cursorX?: number): boolean {

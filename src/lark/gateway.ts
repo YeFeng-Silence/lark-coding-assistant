@@ -57,7 +57,7 @@ export type LarkActionResult =
   | { type: 'startup-conflict'; content: string; request: StartSessionRequest; owner: ManagedSession }
   | {
       type: 'session-picker'; content: string; sessions: ManagedSession[]; activeSessionId?: string;
-      confirmingStopSessionId?: string;
+      confirmingStopSessionId?: string; page?: number;
     };
 
 export interface RemoteGateway {
@@ -193,6 +193,7 @@ export class LarkGateway implements RemoteGateway {
           toast: { type: 'success', content: result.content },
           card: { type: 'raw', data: sessionPickerCard(
             event.chatId, result.sessions, result.activeSessionId, this.signer, result.confirmingStopSessionId,
+            true, result.page ?? 0,
           ) },
         };
       }
@@ -251,11 +252,13 @@ export class LarkGateway implements RemoteGateway {
         if (action.kind === 'session-start-error') {
           await this.sendMessage(event.chatId, { card: sessionPickerCard(
             event.chatId, result.sessions, result.activeSessionId, this.signer, result.confirmingStopSessionId,
+            true, result.page ?? 0,
           ) });
           return;
         }
         await this.updateCardAfterAction(event.messageId, sessionPickerCard(
           event.chatId, result.sessions, result.activeSessionId, this.signer, result.confirmingStopSessionId,
+          true, result.page ?? 0,
         ));
         return;
       }
@@ -493,7 +496,7 @@ export class LarkGateway implements RemoteGateway {
   }
 
   private async sendMessage(chatId: string, input: Parameters<LarkChannel['send']>[1]): Promise<Awaited<ReturnType<LarkChannel['send']>>> {
-    await this.clearProcessing(chatId);
+    void this.clearProcessing(chatId);
     return this.channel.send(chatId, input);
   }
 
