@@ -385,6 +385,8 @@ export function statusCard(status: RuntimeStatus): object {
   };
 }
 
+const SESSION_PAGE_SIZE = 10;
+
 export function sessionPickerCard(
   chatId: string,
   sessions: ManagedSession[],
@@ -392,11 +394,25 @@ export function sessionPickerCard(
   signer: ActionSigner,
   confirmingStopSessionId?: string,
   allowCreate = true,
+  page = 0,
 ): object {
+  const pageCount = Math.max(1, Math.ceil(sessions.length / SESSION_PAGE_SIZE));
+  const safePage = Math.min(Math.max(page, 0), pageCount - 1);
+  const active = activeSessionId ? sessions.find((session) => session.id === activeSessionId) : undefined;
+  const ordered = active ? [active, ...sessions.filter((session) => session !== active)] : sessions;
+  const pageSessions = ordered.slice(safePage * SESSION_PAGE_SIZE, (safePage + 1) * SESSION_PAGE_SIZE);
   const groups = listAgentAdapters()
-    .map((adapter) => ({ adapter, sessions: sessions.filter((session) => session.agent === adapter.id) }))
+    .map((adapter) => ({ adapter, sessions: pageSessions.filter((session) => session.agent === adapter.id) }))
     .filter(({ sessions: group }) => group.length > 0);
-  const elements: object[] = groups.flatMap(({ adapter, sessions: group }, groupIndex) => [
+  const elements: object[] = [];
+  if (pageCount > 1) {
+    elements.push({
+      tag: 'markdown',
+      content: `第 **${safePage + 1}/${pageCount}** 页 · 共 ${sessions.length} 个 session`,
+      margin: '0px 0px 4px 0px',
+    });
+  }
+  elements.push(...groups.flatMap(({ adapter, sessions: group }, groupIndex) => [
     ...(groupIndex > 0 ? [{ tag: 'hr', margin: '6px 0px' }] : []),
     {
       tag: 'markdown',
@@ -410,10 +426,23 @@ export function sessionPickerCard(
       session.id === activeSessionId,
       signer,
       confirmingStopSessionId === session.id,
+      safePage,
     )),
-  ]);
-  if (elements.length > 0) elements.push({ tag: 'hr', margin: '8px 0px' });
+  ]));
+  if (groups.length > 0) elements.push({ tag: 'hr', margin: '8px 0px' });
   else elements.push({ tag: 'markdown', content: '暂无可连接的 Coding Session，可以直接新建一个。' });
+  if (pageCount > 1) {
+    const navButtons: object[] = [];
+    if (safePage > 0) navButtons.push(actionButton('上一页', 'default', signer.sign({
+      kind: 'session-page', agent: active?.agent ?? 'traex', action: 'page', paneId: '', fingerprint: '', chatId,
+      page: safePage - 1,
+    })));
+    if (safePage < pageCount - 1) navButtons.push(actionButton('下一页', 'default', signer.sign({
+      kind: 'session-page', agent: active?.agent ?? 'traex', action: 'page', paneId: '', fingerprint: '', chatId,
+      page: safePage + 1,
+    })));
+    if (navButtons.length > 0) elements.push(buttonRow(navButtons));
+  }
   elements.push(allowCreate
     ? {
         tag: 'button',
@@ -616,6 +645,7 @@ function sessionCard(
   active: boolean,
   signer: ActionSigner,
   confirmingStop = false,
+  page = 0,
 ): object {
   const content = [
     active
@@ -626,8 +656,8 @@ function sessionCard(
   ].join('\n\n');
   const elements: object[] = [{ tag: 'markdown', content }];
   elements.push(confirmingStop
-    ? sessionStopConfirmation(chatId, session, signer)
-    : sessionActions(chatId, session, active, signer));
+    ? sessionStopConfirmation(chatId, session, signer, page)
+    : sessionActions(chatId, session, active, signer, page));
   const contentColumn = {
     tag: 'column',
     width: 'weighted',
@@ -654,7 +684,7 @@ function sessionCard(
   };
 }
 
-function sessionActions(chatId: string, session: ManagedSession, active: boolean, signer: ActionSigner): object {
+function sessionActions(chatId: string, session: ManagedSession, active: boolean, signer: ActionSigner, page = 0): object {
   const buttons: object[] = [];
   if (!active) buttons.push(actionButton(`连接 ${session.id}`, 'primary', signer.sign({
     kind: 'session', agent: session.agent, action: session.id, paneId: session.paneId,
@@ -662,15 +692,15 @@ function sessionActions(chatId: string, session: ManagedSession, active: boolean
   })));
   buttons.push(actionButton('关闭', 'danger', signer.sign({
     kind: 'session-stop', sessionId: session.id, agent: session.agent, action: 'request', paneId: session.paneId,
-    fingerprint: String(session.updatedAt), chatId,
+    fingerprint: String(session.updatedAt), chatId, page,
   })));
   return buttonRow(buttons);
 }
 
-function sessionStopConfirmation(chatId: string, session: ManagedSession, signer: ActionSigner): object {
+function sessionStopConfirmation(chatId: string, session: ManagedSession, signer: ActionSigner, page = 0): object {
   const common = {
     kind: 'session-stop' as const, sessionId: session.id, agent: session.agent, paneId: session.paneId,
-    fingerprint: String(session.updatedAt), chatId,
+    fingerprint: String(session.updatedAt), chatId, page,
   };
   return {
     tag: 'column_set', flex_mode: 'none', columns: [{

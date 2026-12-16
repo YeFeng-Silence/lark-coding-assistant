@@ -357,6 +357,29 @@ esc to interrupt`);
     expect(serialized).not.toContain('＋ 新建 Session');
   });
 
+  it('paginates large session lists and signs page navigation', () => {
+    const sessions = Array.from({ length: 23 }, (_, index) => ({
+      id: `s${index}`, agent: 'traex' as const, sessionName: `lca-s${index}`, paneId: `%${index}`,
+      cwd: `/work/${index}`, agentVersion: '0.201', updatedAt: index,
+    }));
+    const first = sessionPickerCard('oc_1', sessions, 's5', signer) as InteractiveCard;
+    const firstSerialized = JSON.stringify(first);
+    expect(firstSerialized).toContain('第 **1/3** 页');
+    expect(firstSerialized).toContain('共 23 个 session');
+    expect(sessions.filter((session) => firstSerialized.includes(`**${session.id}**`))).toHaveLength(10);
+    const next = first.body.elements
+      .filter((element) => element.tag === 'column_set')
+      .flatMap((element) => element.columns ?? [])
+      .flatMap((column) => column.elements ?? [])
+      .find((element) => element.tag === 'button' && element.text?.content === '下一页');
+    expect(next).toBeDefined();
+    expect(signer.verify(next?.behaviors?.[0]?.value, 'oc_1')).toMatchObject({ kind: 'session-page', page: 1 });
+    const last = sessionPickerCard('oc_1', sessions, 's5', signer, undefined, true, 2) as InteractiveCard;
+    const lastSerialized = JSON.stringify(last);
+    expect(lastSerialized).toContain('第 **3/3** 页');
+    expect(sessions.filter((session) => lastSerialized.includes(`**${session.id}**`))).toHaveLength(3);
+  });
+
   it('renders inline stop confirmation for only the target session', () => {
     const session = {
       id: 'api', agent: 'codex' as const, sessionName: 'lca-api', paneId: '%3', cwd: '/work/api',

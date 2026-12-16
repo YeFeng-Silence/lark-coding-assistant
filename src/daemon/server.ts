@@ -72,12 +72,15 @@ export class AssistantDaemon {
   private interactionNotificationsSuppressed = 0;
   private unresolvedCandidate?: { key: string; since: number };
   private readonly unresolvedNotified = new Set<string>();
+  private unresolvedLastSentAt = new Map<string, number>();
+  private lastSessionDiscoverAt = 0;
   private readonly closedManualCards = new Set<string>();
   private readonly pendingAgentSessionClaims = new Map<string, AgentSessionStartedCandidate>();
   private readonly pendingResumePickers = new Map<string, StartSessionRequest>();
   private readonly startupOperations = new Set<string>();
   private readonly deliveredResumePickers = new Map<string, string>();
   private startupRefreshInFlight?: Promise<void>;
+  private nativeClaimRefreshAt = 0;
   private readonly pendingStartupConflicts = new Map<string, { request: StartSessionRequest; ownerSessionId: string }>();
   private readonly workspaceSnapshots = new WorkspaceSnapshotStore();
   private readonly sessionStarts: SessionStartCoordinator;
@@ -130,6 +133,7 @@ export class AssistantDaemon {
     await this.acquireRuntimeFiles();
     try {
       await this.reconcileSessions(true);
+      this.lastSessionDiscoverAt = Date.now();
       await rm(this.paths.socket, { force: true });
       await new Promise<void>((resolve, reject) => {
         this.server.once('error', reject);
@@ -594,6 +598,42 @@ export class AssistantDaemon {
     return { ok: true };
   }
 
+  private commandLogText(text: string): string {
+    if (/^\/(?:type|submit)\s/.test(text)) {
+      return text.replace(/^(\/(?:type|submit))\s+[\s\S]*$/, '$1 <redacted>');
+    }
+    if (/^\/attach\s+/.test(text)) return '/attach <redacted>';
+    return text.slice(0, 160);
+  }
+
+  private isKnownCommandText(text: string): boolean {
+    return /^\/(?:update|restart|start|tail|manual|key|type|submit|status|sessions|use|detach|stop|attach)(?:\s|$)/.test(text);
+  }
+
+  private splitMergedText(text: string): string[] | undefined {
+    if (this.pendingInteractionInput) return undefined;
+    if (!text.includes('\n\n')) return undefined;
+    const segments = text.split(/\n{2,}/).map((segment) => segment.trim()).filter(Boolean);
+    if (segments.length < 2) return undefined;
+    // Only split when at least one segment is a known command. Plain
+    // multi-line prompts keep their original blank-line structure even when
+    // they contain paths such as /usr/bin/env.
+    if (!segments.some((segment) => this.isKnownCommandText(segment))) return undefined;
+    return segments;
+  }
+
+  private async reportSendFailure(
+    message: NormalizedMessage,
+    command: string,
+    error: unknown,
+    fallback: string,
+  ): Promise<void> {
+    const detail = errorMessage(error);
+    await this.log(`${command} response failed: message=${message.messageId} error=${detail}`);
+    await this.gateway?.sendText(message.chatId, fallback)
+      .catch((sendError) => this.log(`${command} fallback text failed: message=${message.messageId} error=${errorMessage(sendError)}`));
+  }
+
   private async onLarkMessage(message: NormalizedMessage): Promise<void> {
     if (message.chatType !== 'p2p' || message.senderIsBot || message.senderType === 'bot') return;
     const text = message.content.trim();
@@ -608,6 +648,20 @@ export class AssistantDaemon {
       }
     }
     if (message.senderId !== this.state.ownerOpenId || message.chatId !== this.state.boundChatId) return;
+
+    // @larksuite/channel merges rapid text messages with "\n\n" before
+    // dispatch. Command bursts such as /tail 30 + /manual + /status would
+    // otherwise be seen as one unknown message and silently dropped.
+    const mergedSegments = this.splitMergedText(text);
+    if (mergedSegments) {
+      for (const segment of mergedSegments) {
+        await this.onLarkMessage({ ...message, content: segment });
+      }
+      return;
+    }
+    if (this.isKnownCommandText(text)) {
+      await this.log(`command received: message=${message.messageId} chat=${message.chatId} text=${JSON.stringify(this.commandLogText(text))}`);
+    }
 
     if (text === '/update' || text === '/restart') {
       try {
@@ -666,7 +720,12 @@ export class AssistantDaemon {
       const metadata = session
         ? `**${session.id} · ${getAgentAdapter(session.agent).displayName}**  ·  状态 \`${this.screen?.state ?? 'unknown'}\`  ·  ${manualTimestamp()}`
         : '**当前没有 active session**';
-      await this.gateway?.sendMarkdown(message.chatId, `${metadata}\n\n\`\`\`text\n${escapeFence(output).slice(-6800)}\n\`\`\``);
+      try {
+        await this.gateway?.sendMarkdown(message.chatId, `${metadata}\n\n\`\`\`text\n${escapeFence(output).slice(-6800)}\n\`\`\``);
+        await this.log(`command handled: message=${message.messageId} command=tail lines=${lines}`);
+      } catch (error) {
+        await this.reportSendFailure(message, 'tail', error, 'Tail 输出发送失败，请稍后重试；也可发送 /tail 20 减少内容。');
+      }
       return;
     }
     if (text.startsWith('/tail')) {
@@ -674,18 +733,19 @@ export class AssistantDaemon {
       return;
     }
     if (text === '/manual') {
-      await this.poll();
+      await this.withInteractionNotificationsSuppressed(() => this.poll());
       const view = this.currentManualView();
       if (!view) await this.gateway?.sendText(message.chatId, '当前没有可遥控的 active tmux session。');
       else {
         try {
           await this.gateway?.sendManual(message.chatId, view);
+          await this.log(`command handled: message=${message.messageId} command=manual`);
         } catch (error) {
           await this.log(`manual card failed: ${errorMessage(error)}`);
           await this.gateway?.sendText(
             message.chatId,
             '手动遥控卡发送失败。可使用 /tail 120 查看终端，或使用 /key、/type、/submit 操作。',
-          );
+          ).catch((sendError) => this.log(`manual fallback text failed: ${errorMessage(sendError)}`));
         }
       }
       return;
@@ -714,24 +774,30 @@ export class AssistantDaemon {
       return;
     }
     if (text === '/status') {
-      const status = await this.runtimeStatus();
-      await this.gateway?.sendStatus(message.chatId, status);
+      const status = await this.runtimeStatus(this.state.activeSessionId);
+      try {
+        await this.gateway?.sendStatus(message.chatId, status);
+        await this.log(`command handled: message=${message.messageId} command=status`);
+      } catch (error) {
+        await this.reportSendFailure(message, 'status', error, '状态卡片发送失败，请稍后重试。');
+      }
       return;
     }
     if (text === '/sessions') {
-      const sessions = await this.reconcileSessions(true);
+      const sessions = await this.reconcileSessionsForListing();
       try {
         await this.gateway?.sendSessionPicker(
           message.chatId,
           sessions,
           this.state.activeSessionId,
         );
+        await this.log(`command handled: message=${message.messageId} command=sessions count=${sessions.length}`);
       } catch (error) {
         await this.log(`session picker notification failed: ${errorMessage(error)}`);
         await this.gateway?.sendText(
           message.chatId,
           'Session 选择卡片发送失败，请稍后重试；也可以发送 /use <session 名称> 进行切换。',
-        );
+        ).catch((sendError) => this.log(`session picker fallback text failed: ${errorMessage(sendError)}`));
       }
       return;
     }
@@ -782,7 +848,7 @@ export class AssistantDaemon {
         await this.gateway?.sendText(message.chatId, '交互会话已经变化，请重新操作。');
         return;
       }
-      await this.tmux.sendText(session.paneId, message.content, pendingInput.submitOnInput);
+      await this.tmux.sendText(session.paneId, text, pendingInput.submitOnInput);
       this.pendingInteractionInput = undefined;
       if (pendingInput.submitOnInput) {
         await this.waitForInteractionChange(pendingInput.interactionId);
@@ -797,7 +863,7 @@ export class AssistantDaemon {
       }
       if (pendingInput.role === 'custom-input') {
         const refreshed = await this.withInteractionNotificationsSuppressed(async () => {
-          await this.waitForCustomInputValue(pendingInput.interactionId, pendingInput.controlId, message.content);
+          await this.waitForCustomInputValue(pendingInput.interactionId, pendingInput.controlId, text);
           const current = this.screen;
           if (current?.interaction?.semantics && (current.interaction.actionConfidence ?? 0) >= 0.85) {
             await this.gateway?.updateChoice(
@@ -817,18 +883,18 @@ export class AssistantDaemon {
       return;
     }
 
-    await this.gateway?.startProcessing(message);
+    void this.gateway?.startProcessing(message);
     await this.poll();
     if (this.shouldQueueMessage()) {
       if (this.pendingMessages.length >= 100) {
         await this.gateway?.sendText(message.chatId, '待发送队列已满，请先处理当前终端状态。');
         return;
       }
-      this.pendingMessages.push(message.content);
+      this.pendingMessages.push(text);
       await this.gateway?.sendText(message.chatId, `当前终端暂不可安全写入，消息已排队（${this.pendingMessages.length} 条）。`);
       return;
     }
-    const result = await this.send(message.content);
+    const result = await this.send(text);
     if (!result.ok) await this.gateway?.sendText(message.chatId, `未发送：${result.error}`);
   }
 
@@ -900,6 +966,13 @@ export class AssistantDaemon {
     if (event.operator.openId !== this.state.ownerOpenId || event.chatId !== this.state.boundChatId) {
       return { type: 'error', content: '无权操作当前会话。' };
     }
+    if (action.kind === 'session-page') {
+      return this.sessionPickerActionResult(
+        `已切换到第 ${(action.page ?? 0) + 1} 页。`,
+        undefined,
+        action.page ?? 0,
+      );
+    }
     if (action.kind === 'session') {
       const target = this.state.sessions?.[action.action];
       if (!target
@@ -924,7 +997,7 @@ export class AssistantDaemon {
         view: await this.createSessionWorkspaceView(event.chatId),
       };
       if (action.action === 'sessions') {
-        await this.reconcileSessions(true);
+        await this.reconcileSessionsForListing();
         return this.sessionPickerActionResult('已发送最新 Sessions。');
       }
       return { type: 'error', content: '无法识别启动失败卡片操作。' };
@@ -1105,16 +1178,16 @@ export class AssistantDaemon {
       return { type: 'error', content: '目标 session 已变化，请重新发送 /sessions。' };
     }
     if (action.action === 'request') {
-      return this.sessionPickerActionResult(`请确认是否关闭 ${target.id}。`, target.id);
+      return this.sessionPickerActionResult(`请确认是否关闭 ${target.id}。`, target.id, action.page);
     }
     if (action.action === 'cancel') {
-      return this.sessionPickerActionResult(`已取消关闭 ${target.id}。`);
+      return this.sessionPickerActionResult(`已取消关闭 ${target.id}。`, undefined, action.page);
     }
     if (action.action !== 'confirm') return { type: 'error', content: '无法识别关闭操作，请重新发送 /sessions。' };
     if (this.startupOperations.has(target.id)) return { type: 'error', content: 'Session 正在启动，请稍候再关闭。' };
     const stopped = await this.stopSession(target.id);
     if (!stopped.ok) return { type: 'error', content: remoteError(stopped) };
-    return this.sessionPickerActionResult(`已关闭 ${target.id}。`);
+    return this.sessionPickerActionResult(`已关闭 ${target.id}。`, undefined, action.page);
   }
 
   private async handleStartupConflictAction(action: SignedAction): Promise<LarkActionResult> {
@@ -1144,13 +1217,14 @@ export class AssistantDaemon {
     return { type: 'session-created', content: remoteStartSuccess(result.session), session: result.session };
   }
 
-  private sessionPickerActionResult(content: string, confirmingStopSessionId?: string): LarkActionResult {
+  private sessionPickerActionResult(content: string, confirmingStopSessionId?: string, page?: number): LarkActionResult {
     return {
       type: 'session-picker',
       content,
       sessions: Object.values(this.state.sessions ?? {}),
       activeSessionId: this.state.activeSessionId,
       confirmingStopSessionId,
+      page,
     };
   }
 
@@ -2035,7 +2109,7 @@ export class AssistantDaemon {
     if (!paneId) {
       await this.reconcileSessions();
       await this.refreshStartupRecovery();
-      await this.refreshNativeAgentSessionClaims();
+      await this.refreshNativeAgentSessionClaimsThrottled();
       return;
     }
     const pane = await this.tmux.inspect(paneId);
@@ -2056,7 +2130,7 @@ export class AssistantDaemon {
     await this.flushPending();
     await this.reconcileSessions();
     await this.refreshStartupRecovery();
-    await this.refreshNativeAgentSessionClaims();
+    await this.refreshNativeAgentSessionClaimsThrottled();
   }
 
   private async notifyTransition(): Promise<void> {
@@ -2090,6 +2164,7 @@ export class AssistantDaemon {
     if (this.interactionNotificationsSuppressed > 0 || !screen || !session || !this.gateway || !this.state.boundChatId
       || session.startupRecovery
       || this.pendingResumePickers?.has(session.id)
+      || screen.autoManual === false
       || (screen.state !== 'input' && screen.state !== 'unknown') || safeStructuredInteraction(screen)) {
       this.unresolvedCandidate = undefined;
       return;
@@ -2100,6 +2175,15 @@ export class AssistantDaemon {
       return;
     }
     if (Date.now() - this.unresolvedCandidate.since < 3_000 || this.unresolvedNotified.has(key)) return;
+    const now = Date.now();
+    const cooldownKey = `${session.id}:${session.paneId}`;
+    const lastSentAt = this.unresolvedLastSentAt ?? (this.unresolvedLastSentAt = new Map<string, number>());
+    if (now - (lastSentAt.get(cooldownKey) ?? 0) < 60_000) return;
+    lastSentAt.set(cooldownKey, now);
+    if (lastSentAt.size > 256) {
+      const oldest = lastSentAt.keys().next().value;
+      if (oldest !== undefined) lastSentAt.delete(oldest);
+    }
     remember(this.unresolvedNotified, key, 256);
     try {
       await this.gateway.sendManual(
@@ -2255,6 +2339,13 @@ export class AssistantDaemon {
       }
     }
     return { ok: true };
+  }
+
+  private async refreshNativeAgentSessionClaimsThrottled(): Promise<void> {
+    const now = Date.now();
+    if (now - this.nativeClaimRefreshAt < 15_000) return;
+    this.nativeClaimRefreshAt = now;
+    await this.refreshNativeAgentSessionClaims();
   }
 
   private async refreshNativeAgentSessionClaims(): Promise<void> {
@@ -2440,19 +2531,26 @@ export class AssistantDaemon {
       this.clearPendingCompletion();
       return;
     }
-    if (this.screen?.state !== 'idle') return;
-    const quietSince = Math.max(this.pendingCompletionAt, this.outputStableSince);
-    if (Date.now() - quietSince < this.completionQuietMs) return;
+    // The Stop hook is the authoritative turn-complete signal. A screen that
+    // is still unknown after the quiet period should not swallow the final
+    // answer; send it with a /manual hint instead of falling back to a manual
+    // control card.
+    if (this.screen?.state !== 'idle' && this.screen?.state !== 'unknown') return;
+    if (Date.now() - this.pendingCompletionAt < this.completionQuietMs) return;
 
     // Clear before sending so a slow Lark request cannot duplicate the notification.
     this.clearPendingCompletion();
+    this.unresolvedCandidate = undefined;
     const adapter = getAgentAdapter(session.agent);
     const output = candidate.lastAssistantMessage.trim();
     if (!output) return;
+    const hint = this.screen?.state === 'unknown'
+      ? '\n\n_当前终端画面未识别，可发送 /manual 继续操作。_'
+      : '';
     await this.gateway.sendMarkdown(
       this.state.boundChatId,
-      `**${adapter.displayName} 等待用户输入**\n\n${output}`,
-    );
+      `**${adapter.displayName} 等待用户输入**\n\n${output}${hint}`,
+    ).catch((error) => this.log(`completion notification failed: ${errorMessage(error)}`));
   }
 
   private clearPendingCompletion(): void {
@@ -2480,6 +2578,14 @@ export class AssistantDaemon {
 
   private activeSession(): ManagedSession | undefined {
     return this.state.activeSessionId ? this.state.sessions?.[this.state.activeSessionId] : undefined;
+  }
+
+  private async reconcileSessionsForListing(): Promise<ManagedSession[]> {
+    const now = Date.now();
+    const last = this.lastSessionDiscoverAt ?? 0;
+    const discover = now - last >= 10_000;
+    if (discover) this.lastSessionDiscoverAt = now;
+    return this.reconcileSessions(discover);
   }
 
   private async reconcileSessions(discover = false, signal?: AbortSignal): Promise<ManagedSession[]> {
@@ -2733,7 +2839,10 @@ export class AssistantDaemon {
   }
 
   private async log(message: string): Promise<void> {
-    await appendFile(this.paths.logFile, `${new Date().toISOString()} ${message}\n`, { mode: 0o600 });
+    // Logging must never break command handling (for example when a test
+    // harness or a partially initialized runtime has no logs directory yet).
+    await appendFile(this.paths.logFile, `${new Date().toISOString()} ${message}\n`, { mode: 0o600 })
+      .catch(() => undefined);
   }
 }
 

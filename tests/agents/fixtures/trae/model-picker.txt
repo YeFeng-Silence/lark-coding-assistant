@@ -1,0 +1,16 @@
+Select Model
+
+ Session   Review   Plan
+
+Type to search models
+▲
+ Seed-2.1-Pro-0915                Available for reasoning and image input
+ Seed-2.1-Turbo                   Available for reasoning and image input
+❯ DeepSeek-V4.1-Flash (current)    Available for reasoning and image input
+ GLM-5.4                          Available for reasoning and image input
+ GPT-6.2-Astra                    Available for reasoning and image input, beta
+ GPT-6.2-Sol                      Available for reasoning and image input, beta
+ GPT-6.1-Sol                      Available for reasoning and image input, beta
+ GPT-6-Astra                      Available for reasoning and image input, beta
+▼
+ enter confirm  |  esc go back
