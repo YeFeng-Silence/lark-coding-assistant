@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { CardActionEvent } from '@larksuite/channel';
 import { AssistantDaemon } from '../../src/daemon/server.js';
 import type { ManagedSession, SessionState } from '../../src/core/model.js';
-import type { ScreenDetection } from '../../src/screen/detector.js';
+import { detectCodexScreen, type ScreenDetection } from '../../src/screen/detector.js';
 import type { SignedAction } from '../../src/lark/action-signing.js';
 import type { LarkActionResult, RemoteGateway } from '../../src/lark/gateway.js';
-import type { ManualControlView } from '../../src/lark/cards.js';
+import { manualTarget, type ManualControlView } from '../../src/lark/cards.js';
 
 describe('manual terminal control', () => {
   it('executes one fresh key and refreshes instead of executing a stale action', async () => {
@@ -123,6 +123,85 @@ describe('manual terminal control', () => {
       'manual fallback sent: session=assistant agent=codex pane=%1 state=unknown fingerprint=fp-1',
     ]);
   });
+
+  it('blocks a remote replaced while the terminal is being inspected, even with the same fingerprint', async () => {
+    const { internal, session } = harness();
+    let current = true;
+    internal.gateway = gateway({ isCurrentManualCard: () => current });
+    internal.poll = async () => { current = false; };
+    const writes: string[] = [];
+    internal.tmux = {
+      sendKey: async (_pane, key) => { writes.push(key); },
+      sendText: async (_pane, text) => { writes.push(text); },
+    };
+    for (const key of ['enter', 'submit', 'refresh']) {
+      current = true;
+      const action = manualAction(session, key, internal.screen.fingerprint, 'explicit');
+      const result = await internal.handleManualAction(action, event(action, 'old'));
+      expect(result).toMatchObject({ type: 'error', content: expect.stringContaining('已失效') });
+    }
+    expect(writes).toEqual([]);
+  });
+
+  it('reopens a collapsed question with either shortcut, even after the automatic attempt', async () => {
+    const { internal, session } = harness();
+    const keys: string[] = [];
+    internal.tmux = {
+      sendKey: async (_paneId, key) => { keys.push(key); },
+      sendText: async () => undefined,
+    };
+    internal.screen = detectCodexScreen('? 1 question\n    ⇧← to answer');
+    for (const name of ['shift-left', 'shift-left', 'alt-up', 'enter']) {
+      const action = manualAction(session, name, internal.screen.fingerprint);
+      const result = await internal.handleManualAction(action, event(action));
+      expect(result.type).toBe('manual');
+    }
+    expect(keys).toEqual(['S-Left', 'S-Left', 'M-Up']);
+  });
+
+  it('refuses delayed Enter or text if another option or question now has focus', async () => {
+    const { internal, session } = harness();
+    const writes: string[] = [];
+    internal.tmux = {
+      sendKey: async (_paneId, key) => { writes.push(key); },
+      sendText: async (_paneId, text) => { writes.push(text); },
+    };
+    const raw = 'Question 1/1 (1 unanswered)\nPick one?\n› 1. A\n  2. B\nenter to submit answer';
+    internal.updateScreen(detectCodexScreen(raw));
+    const target = manualTarget(session, internal.screen);
+    expect(target.questionId).toBeTruthy();
+    for (const changed of [raw.replace('› 1. A\n  2.', '  1. A\n› 2.'), raw.replace('Pick one?', 'Pick a different one?'), '› ']) {
+      internal.updateScreen(detectCodexScreen(changed));
+      for (const name of ['enter', 'submit']) {
+        const action = { ...manualAction(session, name, target.fingerprint), ...target };
+        const result = await internal.handleManualAction(action, event(action, 'answer'));
+        expect(result).toMatchObject(changed.includes('Pick one?')
+          ? { type: 'manual', view: { state: 'stale' } }
+          : { type: 'error', content: expect.stringContaining('已失效') });
+      }
+    }
+    expect(writes).toEqual([]);
+  });
+
+  it('checks the original single-choice card before navigating to an answer or an editor', async () => {
+    const { internal, session } = harness();
+    const keys: string[] = [];
+    internal.tmux = {
+      sendKey: async (_paneId, key) => { keys.push(key); },
+      sendText: async () => undefined,
+    };
+    const raw = 'Question 1/1 (1 unanswered)\nFirst?\n› 1. A\n  2. None of the above\ntab to add notes | enter to submit answer';
+    const old = detectCodexScreen(raw);
+    internal.screen = detectCodexScreen(raw.replace('First?', 'Second?'));
+    for (const key of ['1', '2']) {
+      const action: SignedAction = {
+        ...manualAction(session, key, old.interaction!.revision!), kind: 'choice', interactionKind: 'question',
+      };
+      const result = await internal.handleChoiceAction(action, session, event(action));
+      expect(result).toMatchObject({ type: 'error', content: expect.stringContaining('旧操作未执行') });
+    }
+    expect(keys).toEqual([]);
+  });
 });
 
 function harness(): {
@@ -164,8 +243,10 @@ interface InternalDaemon {
     sendText(paneId: string, text: string, submit: boolean): Promise<void>;
   };
   poll(): Promise<void>;
+  updateScreen(next: ScreenDetection): void;
   handleManualAction(action: SignedAction, event: CardActionEvent): Promise<LarkActionResult>;
   maybeNotifyUnresolved(): Promise<void>;
+  handleChoiceAction(action: SignedAction, session: ManagedSession, event: CardActionEvent): Promise<LarkActionResult>;
 }
 
 function unresolvedScreen(): ScreenDetection {

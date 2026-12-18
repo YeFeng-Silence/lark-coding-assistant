@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CardActionEvent, NormalizedMessage } from '@larksuite/channel';
 import type { LarkActionResult, LarkGatewayHandler } from '../../src/lark/gateway.js';
 import type { SignedAction } from '../../src/lark/action-signing.js';
-import { detectClaudeScreen } from '../../src/screen/detector.js';
+import { manualTarget, type ManualControlView } from '../../src/lark/cards.js';
+import { detectClaudeScreen, detectCodexScreen } from '../../src/screen/detector.js';
 import type { SessionCreateView } from '../../src/workspace/session-create.js';
+import type { TmuxController } from '../../src/tmux/controller.js';
 
 const createView = (cwd = '/work'): SessionCreateView => ({
   mode: 'manual', page: 0, pageCount: 1, candidates: [], partial: false, warnings: [],
@@ -622,6 +624,382 @@ Enter to select · ↑/↓ to navigate · Esc to cancel`);
     });
     await vi.waitFor(() => expect(actions).toHaveLength(2));
     expect(actions.map(({ fingerprint }) => fingerprint)).toEqual(['manual-fp-1', 'manual-fp-2']);
+  });
+
+  async function manualBridge(raw = 'Which branch?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt') {
+    const { LarkGateway } = await import('../../src/lark/gateway.js');
+    const view: ManualControlView = {
+      session: { id: 'live', agent: 'codex', sessionName: 'lca-live', paneId: '%7', cwd: '/tmp', agentVersion: 'test', updatedAt: 1 },
+      screen: detectCodexScreen(raw), output: raw, capturedAt: new Date(), mode: 'explicit',
+    };
+    const onAction = vi.fn<LarkGatewayHandler['onAction']>(async () => ({ type: 'manual', content: 'ok', view }));
+    const gateway = new LarkGateway({
+      tenant: 'feishu', appId: 'app', tmuxBinary: 'tmux', pollIntervalMs: 100, workspaceRoots: [],
+      agentBinaries: { codex: 'codex', traex: 'traex', claude: 'claude' },
+    }, { appSecret: 'secret', callbackSecret: 'callback' }, { onMessage: async () => undefined, onAction });
+    if (view.screen.interaction?.kind === 'question') {
+      view.screen.questionId = 'original';
+      gateway.syncManualQuestion('oc_1', view.session.id, view.screen.questionId);
+    }
+    const listener = mocks.listeners.get('cardAction')!;
+    const send = async (messageId: string, current = view, chatId = 'oc_1') => {
+      if (current.screen.questionId) gateway.syncManualQuestion(chatId, current.session.id, current.screen.questionId);
+      mocks.send.mockResolvedValueOnce({ messageId });
+      await gateway.sendManual(chatId, current);
+      return (mocks.send.mock.calls.at(-1) as unknown as [string, { card: object }])[1].card;
+    };
+    const click = (messageId: string, card: unknown, label: string, chatId = 'oc_1') => {
+      const value = findCallbackValue(card, label);
+      expect(value).toBeDefined();
+      return listener({ messageId, chatId, operator: { openId: 'ou_1' }, action: { value, tag: 'button' } });
+    };
+    return { gateway, view, listener, onAction, send, click };
+  }
+
+  it.each([false, true])('retires signed question cards and reports a cancelled submit when withdrawn=%s', async (withdrawn) => {
+    const { AssistantDaemon } = await import('../../src/daemon/server.js');
+    const { AppStore } = await import('../../src/core/store.js');
+    const { resolveAppPaths } = await import('../../src/core/paths.js');
+    const h = await manualBridge('› ');
+    const session = h.view.session;
+    let raw = '? 2 questions\n    ⇧← to answer';
+    const completed = '• Working (20s • esc to interrupt)\n› ';
+    const submitted: string[] = [];
+    const tmux = {
+      inspect: async () => ({ dead: false }), capture: async () => raw,
+      sendKey: vi.fn(async (_pane: string, key: string) => {
+        if (key === 'S-Left') raw = '1 of 2\nProceed?\n\n› 1. Yes\n  2. No\n  3. Other\n\nenter submit   ⌃] skip   ⇧→ main prompt';
+        if (key === 'Enter') raw = 'Which branch?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt';
+      }),
+      sendText: vi.fn<TmuxController['sendText']>(async (_pane, text, _submit, guard) => {
+        await guard?.('paste');
+        raw = withdrawn ? completed : raw.replace('Type your answer', text);
+        await guard?.('enter');
+        submitted.push(text);
+        raw = completed;
+      }),
+    };
+    const paths = resolveAppPaths('/tmp');
+    const daemon = new AssistantDaemon(new AppStore(paths), paths);
+    Object.assign(daemon, {
+      state: { ownerOpenId: 'ou_1', boundChatId: 'oc_1', activeSessionId: session.id, sessions: { [session.id]: session } },
+      tmux, gateway: h.gateway, log: async () => {}, reconcileSessions: async () => {},
+      refreshStartupRecovery: async () => {}, refreshNativeAgentSessionClaims: async () => {},
+    });
+    const internal = daemon as unknown as { poll(): Promise<void>; onLarkAction: LarkGatewayHandler['onAction'] };
+    h.onAction.mockImplementation((event, action) => internal.onLarkAction(event, action));
+    const sent = mocks.send.mock.calls as unknown as Array<[string, { card: object }]>;
+    mocks.send.mockResolvedValueOnce({ messageId: 'om_first' }).mockResolvedValueOnce({ messageId: 'om_second' });
+    await internal.poll();
+    const first = sent[0]![1].card;
+    expect(findCallbackValue(first, 'Enter')).toMatchObject({ kind: 'manual', questionId: expect.any(String) });
+    await h.click('om_first', first, 'Enter');
+    await h.onAction.mock.results[0]!.value;
+    expect(JSON.stringify(mocks.updateCard.mock.calls.at(-1))).toContain('原问题已结束');
+    expect(await h.click('om_first', first, '↖ 刷新')).toMatchObject({ toast: { type: 'warning' } });
+    await internal.poll();
+    await internal.poll();
+    const second = sent[1]![1].card;
+    const name = JSON.stringify(second).match(/"name":"(submit_[a-f0-9]+)"/)?.[1];
+    expect(name).toBeDefined();
+    await h.listener({ messageId: 'om_second', chatId: 'oc_1', operator: { openId: 'ou_1' },
+      action: { tag: 'button', name, formValue: { manual_text: 'main' } } });
+    await h.onAction.mock.results[1]!.value;
+    expect(await h.click('om_second', second, 'Enter')).toMatchObject({ toast: { type: 'warning' } });
+    expect(tmux.sendKey.mock.calls).toEqual([['%7', 'S-Left'], ['%7', 'Enter']]);
+    expect(tmux.sendText).toHaveBeenCalledExactlyOnceWith('%7', 'main', true, expect.any(Function));
+    expect(submitted).toEqual(withdrawn ? [] : ['main']);
+    expect(h.onAction).toHaveBeenCalledTimes(2);
+    expect(mocks.send).toHaveBeenCalledTimes(withdrawn ? 3 : 2);
+    if (withdrawn) expect(sent[2]![1]).toMatchObject({ text: expect.stringContaining('未发送 Enter') });
+    expect(mocks.updateCard).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(mocks.updateCard.mock.calls)).not.toMatch(/"button"|"form"/);
+  });
+
+  it.each(['ordinary prompt', 'Which branch?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt'])(
+    'disables every previous remote on identical screens, including refresh and text: %s', async (raw) => {
+      const h = await manualBridge(raw);
+      const first = await h.send('om_a', { ...h.view, mode: 'fallback' });
+      const second = await h.send('om_b');
+      const newest = await h.send('om_c');
+      for (const [id, card] of [['om_a', first], ['om_b', second]] as const) {
+        for (const label of ['Enter', '↖ 刷新', '↓', '结束遥控']) {
+          expect(await h.click(id, card, label)).toMatchObject({ toast: { content: expect.stringContaining('已失效') } });
+        }
+        const name = JSON.stringify(card).match(/"name":"(submit(?:_[a-f0-9]+)?)"/)?.[1];
+        expect(name).toBeDefined();
+        await h.listener({ messageId: id, chatId: 'oc_1', operator: { openId: 'ou_1' },
+          action: { tag: 'button', name, formValue: { manual_text: 'old answer' } } });
+      }
+      await h.click('om_c', first, '↑');
+      expect(h.onAction).not.toHaveBeenCalled();
+      expect(mocks.updateCard).toHaveBeenCalledWith('om_a', expect.any(Object));
+      expect(mocks.updateCard).toHaveBeenCalledWith('om_b', expect.any(Object));
+      expect(mocks.updateCard).not.toHaveBeenCalledWith('om_c', expect.any(Object));
+      expect(await h.click('om_c', newest, 'Enter')).toMatchObject({ toast: { type: 'success' } });
+      expect(h.onAction).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('does not revoke the current manual card until its replacement is successfully sent', async () => {
+    const h = await manualBridge();
+    const card = await h.send('om_live');
+    mocks.send.mockRejectedValueOnce(new Error('offline'));
+    await expect(h.gateway.sendManual('oc_1', h.view)).rejects.toThrow('offline');
+    expect(mocks.updateCard).not.toHaveBeenCalled();
+    expect(await h.click('om_live', card, 'Enter')).toMatchObject({ toast: { type: 'success' } });
+    expect(h.onAction).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([undefined, 'replacement'])('retires a question before any click when the next id is %s', async (id) => {
+    const h = await manualBridge();
+    const card = await h.send('om_original');
+    const name = JSON.stringify(card).match(/"name":"(submit_[a-f0-9]+)"/)?.[1];
+    expect(name).toBeDefined();
+    h.gateway.syncManualQuestion('oc_1', 'other', id);
+    h.gateway.syncManualQuestion('other', 'live', id);
+    h.gateway.syncManualQuestion('oc_1', 'live', 'original');
+    expect(mocks.updateCard).not.toHaveBeenCalled();
+    h.gateway.syncManualQuestion('oc_1', 'live', id);
+    h.gateway.syncManualQuestion('oc_1', 'live', id);
+    expect(mocks.updateCard).toHaveBeenCalledTimes(1);
+    const disabled = JSON.stringify(mocks.updateCard.mock.calls[0]);
+    expect(disabled).toContain('原问题已结束');
+    expect(disabled).not.toMatch(/"button"|"form"|Which branch/);
+    for (const label of ['Enter', '↖ 刷新', '↑']) {
+      expect(await h.click('om_original', card, label)).toMatchObject({ toast: { type: 'warning' } });
+    }
+    expect(await h.listener({
+      messageId: 'om_original', chatId: 'oc_1', operator: { openId: 'ou_1' },
+      action: { tag: 'button', name, formValue: { manual_text: 'stale' } },
+    })).toMatchObject({ toast: { type: 'warning' } });
+    expect(h.onAction).not.toHaveBeenCalled();
+  });
+
+  it('rejects a collapsed question after withdrawal even if the card cannot be edited', async () => {
+    const h = await manualBridge('? 1 question\n    ⇧← to answer');
+    const card = await h.send('om_folded');
+    mocks.updateCard.mockRejectedValueOnce(new Error('edit unavailable'));
+    h.gateway.syncManualQuestion('oc_1', 'live', undefined);
+    await h.click('om_folded', card, '展开问题 Shift+←');
+    await h.click('om_folded', card, '↖ 刷新');
+    expect(h.onAction).not.toHaveBeenCalled();
+  });
+
+  it('keeps the refreshed folded remote usable after a duplicate callback without a form', async () => {
+    const h = await manualBridge('? 1 question\n    ⇧← to answer');
+    const card = await h.send('om_folded');
+    await h.click('om_folded', card, '↖ 刷新');
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await h.click('om_folded', card, '↖ 刷新')).toMatchObject({ toast: { type: 'warning' } });
+    expect(mocks.updateCard).toHaveBeenCalledTimes(1);
+    const refreshed = (mocks.updateCard.mock.calls[0] as unknown as [string, object])[1];
+    await h.click('om_folded', refreshed, '展开问题 Shift+←');
+    expect(h.onAction).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not activate a question that was answered while its card was being sent', async () => {
+    const h = await manualBridge();
+    const old = await h.send('om_old', { ...h.view, screen: detectCodexScreen('› '), output: '› ' });
+    mocks.send.mockClear();
+    let finish!: (result: { messageId: string }) => void;
+    mocks.send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const pending = h.gateway.sendManual('oc_1', h.view);
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+    const card = (mocks.send.mock.calls[0] as unknown as [string, { card: object }])[1].card;
+    h.gateway.syncManualQuestion('oc_1', 'live', undefined);
+    finish({ messageId: 'om_late' });
+    await pending;
+    expect(JSON.stringify(mocks.updateCard.mock.calls.at(-1))).toContain('原问题已结束');
+    await h.click('om_late', card, 'Enter');
+    await h.click('om_old', old, 'Enter');
+    expect(h.onAction).not.toHaveBeenCalled();
+  });
+
+  it('disables a completed question again after a stale Feishu refresh overwrites its message', async () => {
+    const h = await manualBridge();
+    const card = await h.send('om_original');
+    let finish!: () => void;
+    mocks.updateCard.mockImplementationOnce(() => new Promise<undefined>((resolve) => { finish = () => resolve(undefined); }));
+    await h.click('om_original', card, '↖ 刷新');
+    await vi.waitFor(() => expect(mocks.updateCard).toHaveBeenCalledTimes(1));
+    h.gateway.syncManualQuestion('oc_1', 'live', 'replacement');
+    await h.click('om_original', card, 'Enter');
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mocks.updateCard).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(mocks.updateCard.mock.calls.at(-1))).toContain('原问题已结束');
+    await h.click('om_original', card, '↓');
+    expect(h.onAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves ordinary remotes on their original ten minute expiry', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = await manualBridge('› ');
+      const card = await h.send('om_shell');
+      h.gateway.syncManualQuestion('oc_1', 'live', 'a');
+      h.gateway.syncManualQuestion('oc_1', 'live', undefined);
+      expect(mocks.updateCard).not.toHaveBeenCalled();
+      vi.setSystemTime(Date.now() + 10 * 60_000 + 1);
+      await h.click('om_shell', card, '↖ 刷新');
+      expect(h.onAction).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('rejects manual callbacks after a daemon restart, even with the same secret and terminal', async () => {
+    const old = await manualBridge();
+    const card = await old.send('om_old');
+    const restarted = await manualBridge();
+    await restarted.click('om_old', card, 'Enter');
+    await restarted.click('om_old', card, '↖ 刷新');
+    expect(restarted.onAction).not.toHaveBeenCalled();
+    const current = await restarted.send('om_current');
+    await restarted.click('om_current', current, 'Enter');
+    expect(restarted.onAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks replaced collapsed controls even if Feishu cannot update the original message', async () => {
+    const h = await manualBridge('? 1 question\n    ⇧← to answer');
+    const first = await h.send('om_a');
+    mocks.updateCard.mockRejectedValueOnce(new Error('update no longer allowed'));
+    const second = await h.send('om_b');
+    await h.click('om_a', first, '展开问题 Shift+←');
+    expect(h.onAction).not.toHaveBeenCalled();
+    await h.click('om_b', second, '展开问题 Shift+←');
+    expect(h.onAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not reactivate a superseded card when an older refresh finishes late', async () => {
+    const h = await manualBridge();
+    let finish!: (result: LarkActionResult) => void;
+    h.onAction.mockImplementationOnce(async () => new Promise((resolve) => { finish = resolve; }));
+    const first = await h.send('om_a');
+    await h.click('om_a', first, '↖ 刷新');
+    const second = await h.send('om_b');
+    finish({ type: 'manual', content: 'updated', view: h.view });
+    await new Promise((resolve) => setImmediate(resolve));
+    await h.click('om_a', first, 'Enter');
+    expect(h.onAction).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(mocks.updateCard.mock.calls)).not.toContain('输入并提交');
+    await h.click('om_b', second, 'Enter');
+    expect(h.onAction).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the newest successful issue when the previous send completes out of order', async () => {
+    const h = await manualBridge();
+    let finish!: (result: { messageId: string }) => void;
+    mocks.send.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const older = h.gateway.sendManual('oc_1', h.view);
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+    const first = (mocks.send.mock.calls[0] as unknown as [string, { card: object }])[1].card;
+    const latest = await h.send('om_latest');
+    finish({ messageId: 'om_late' });
+    await older;
+    expect(mocks.updateCard).toHaveBeenCalledWith('om_late', expect.any(Object));
+    await h.click('om_late', first, 'Enter');
+    expect(h.onAction).not.toHaveBeenCalled();
+    await h.click('om_latest', latest, 'Enter');
+    expect(h.onAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the active remote independent for each chat and managed session', async () => {
+    const h = await manualBridge();
+    const otherChat = await h.send('om_other_chat', h.view, 'oc_2');
+    const otherSession = await h.send('om_other_session', {
+      ...h.view, session: { ...h.view.session, id: 'elsewhere', paneId: '%8' },
+    });
+    await h.send('om_first');
+    await h.send('om_last');
+    expect(mocks.updateCard).toHaveBeenCalledTimes(1);
+    const disabled = (mocks.updateCard.mock.calls[0] as unknown as [string, object]);
+    expect(disabled[0]).toBe('om_first');
+    expect(JSON.stringify(disabled[1])).toContain('手动遥控卡已失效');
+    expect(JSON.stringify(disabled[1])).not.toContain('"button"');
+    await h.click('om_other_chat', otherChat, 'Enter', 'oc_2');
+    await h.click('om_other_session', otherSession, 'Enter');
+    expect(h.onAction).toHaveBeenCalledTimes(2);
+  });
+
+  it('retains the new card if an in-flight UI update from the old one finishes last', async () => {
+    const h = await manualBridge();
+    const first = await h.send('om_first');
+    let finish!: () => void;
+    mocks.updateCard.mockImplementationOnce(async () => new Promise<undefined>((resolve) => {
+      finish = () => resolve(undefined);
+    }));
+    await h.click('om_first', first, '↖ 刷新');
+    await vi.waitFor(() => expect(mocks.updateCard).toHaveBeenCalledTimes(1));
+    const next = await h.send('om_next');
+    finish();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(JSON.stringify(mocks.updateCard.mock.calls.at(-1))).toContain('手动遥控卡已失效');
+    const oldName = JSON.stringify(first).match(/"name":"(submit_[a-f0-9]+)"/)?.[1];
+    await h.listener({ messageId: 'om_first', chatId: 'oc_1', operator: { openId: 'ou_1' },
+      action: { name: oldName, formValue: { manual_text: 'obsolete' }, tag: 'button' } });
+    expect(h.onAction).toHaveBeenCalledTimes(1);
+    await h.click('om_next', next, 'Enter');
+    expect(h.onAction).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps question buttons and free-text submissions working overnight while the original editor is open', async () => {
+    const { LarkGateway } = await import('../../src/lark/gateway.js');
+    vi.useFakeTimers();
+    try {
+      const session = {
+        id: 'assistant', agent: 'codex' as const, sessionName: 'lca-assistant', paneId: '%7',
+        cwd: '/tmp', agentVersion: 'test', updatedAt: 1,
+      };
+      const view = (raw: string) => ({
+        session, screen: { ...detectCodexScreen(raw), questionId: 'original' }, output: raw, capturedAt: new Date(),
+      });
+      const first = view('? 1 question · 5s\n    ⇧← to answer');
+      const second = view('Which branch?\n\nType your answer\n\nenter submit   ⌃] skip   ⇧→ main prompt');
+      const third = view('Which branch?\n\nmain\n\nenter submit   ⌃] skip   ⇧→ main prompt');
+      const actions: SignedAction[] = [];
+      const gateway = new LarkGateway({
+        tenant: 'feishu', appId: 'app', tmuxBinary: 'tmux', pollIntervalMs: 100, workspaceRoots: [],
+        agentBinaries: { codex: 'codex', traex: 'traex', claude: 'claude' },
+      }, { appSecret: 'secret', callbackSecret: 'callback' }, {
+        onMessage: async () => undefined,
+        onAction: async (_event, action) => {
+          actions.push(action);
+          return { type: 'manual', content: 'updated', view: actions.length === 1 ? second : third };
+        },
+      });
+      gateway.syncManualQuestion('oc_1', session.id, 'original');
+      await gateway.sendManual('oc_1', first);
+      const sentCard = (mocks.send.mock.calls as unknown as Array<[string, { card: object }]>)[0]![1].card;
+      expect(JSON.stringify(sentCard)).not.toContain('输入并提交');
+      const open = findCallbackValue(sentCard, '展开问题 Shift+←');
+      const listener = mocks.listeners.get('cardAction')!;
+      const event = { messageId: 'om_form', chatId: 'oc_1', operator: { openId: 'ou_1' } };
+      vi.setSystemTime(Date.now() + 86_400_000);
+      await listener({ ...event, action: { value: open, tag: 'button' } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(actions[0]).toMatchObject({ action: 'shift-left', ...manualTarget(session, first.screen), questionId: 'original' });
+      const updates = mocks.updateCard.mock.calls as unknown as Array<[string, object]>;
+      const updated = updates[0]![1];
+      expect(findCallbackValue(updated, 'Enter')).toMatchObject(manualTarget(session, second.screen));
+      const name = JSON.stringify(updated).match(/"name":"(submit_[a-f0-9]+)"/)?.[1];
+      expect(name).toBeDefined();
+      vi.setSystemTime(Date.now() + 86_400_000);
+      const submit = { ...event, action: { tag: 'button', name, formValue: { manual_text: 'main' } } };
+      await listener(submit);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(actions[1]).toMatchObject({ action: 'submit', ...manualTarget(session, second.screen), questionId: 'original' });
+      expect(JSON.stringify(updates[1]![1])).not.toContain(name);
+      expect(await listener(submit)).toMatchObject({ toast: { content: expect.stringContaining('/manual') } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(actions).toHaveLength(2);
+      expect(updates).toHaveLength(2);
+      const nextName = JSON.stringify(updates[1]![1]).match(/"name":"(submit_[a-f0-9]+)"/)?.[1];
+      await listener({ ...submit, action: { ...submit.action, name: nextName } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(actions[2]).toMatchObject({ action: 'submit', ...manualTarget(session, third.screen) });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('acknowledges a manual close immediately and explicitly updates the original card', async () => {

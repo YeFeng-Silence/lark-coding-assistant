@@ -8,6 +8,9 @@ import { parseStartupRecovery } from '../session/startup-recovery.js';
 // TUI paste detection can briefly interpret Enter as a pasted newline.
 const PASTE_SUBMIT_DELAY_MS = 300;
 
+/** Throw to stop the queued write before the specified step. */
+export type TextWriteGuard = (step: 'paste' | 'enter') => Promise<void>;
+
 const PANE_FORMAT = '#{session_name}\t#{pane_id}\t#{pane_pid}\t#{pane_start_command}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_dead}\t#{pane_dead_status}\t#{cursor_x}\t#{cursor_y}';
 const METADATA_OPTIONS = {
   managed: '@lca-managed',
@@ -201,7 +204,7 @@ export class TmuxController {
     ], { signal });
   }
 
-  sendText(paneId: string, input: string, submit = true): Promise<void> {
+  sendText(paneId: string, input: string, submit = true, guard?: TextWriteGuard): Promise<void> {
     assertSafeTmuxTarget(paneId);
     const text = sanitizeRemoteInput(input);
     if (!text.trim()) return Promise.reject(new Error('message is empty after sanitization'));
@@ -209,12 +212,14 @@ export class TmuxController {
       const bufferName = `lca-${process.pid}-${randomBytes(6).toString('hex')}`;
       await runFileWithInput(this.binary, ['load-buffer', '-b', bufferName, '-'], text);
       try {
+        if (guard) await guard('paste');
         await runFile(this.binary, ['paste-buffer', '-p', '-r', '-b', bufferName, '-d', '-t', paneId]);
       } finally {
         await runFile(this.binary, ['delete-buffer', '-b', bufferName]).catch(() => undefined);
       }
       if (submit) {
         await new Promise((resolve) => setTimeout(resolve, PASTE_SUBMIT_DELAY_MS));
+        if (guard) await guard('enter');
         await runFile(this.binary, ['send-keys', '-t', paneId, 'Enter']);
       }
     };
@@ -224,7 +229,7 @@ export class TmuxController {
 
   async sendKey(paneId: string, key: string, signal?: AbortSignal): Promise<void> {
     assertSafeTmuxTarget(paneId);
-    if (!/^(Enter|Escape|Space|Tab|BSpace|Up|Down|Left|Right|PPage|NPage|C-c|C-u|C-k|C-Enter|[yandpcq1-9])$/.test(key)) {
+    if (!/^(Enter|Escape|Space|Tab|BSpace|Up|Down|Left|Right|S-Left|S-Right|M-Up|PPage|NPage|C-c|C-u|C-k|C-Enter|[yandpcq1-9])$/.test(key)) {
       throw new Error(`unsupported tmux key: ${key}`);
     }
     await runFile(this.binary, ['send-keys', '-t', paneId, key], { signal });

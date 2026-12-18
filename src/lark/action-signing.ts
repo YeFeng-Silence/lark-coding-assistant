@@ -10,6 +10,7 @@ export interface SignedAction {
   interactionKind?: ChoiceInteractionKind;
   sessionId?: string;
   manualMode?: 'explicit' | 'fallback';
+  questionId?: string;
   snapshotId?: string;
   page?: number;
   agent: AgentId;
@@ -23,10 +24,12 @@ export interface SignedAction {
 }
 
 type UnsignedAction = Omit<SignedAction, 'v' | 'nonce' | 'expiresAt' | 'sig'>;
-const APPROVAL_NONCE_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const PENDING_NONCE_RETENTION_MS = 7 * 24 * 60 * 60_000;
 
-function remainsValidWhilePending(kind: SignedAction['kind']): boolean {
-  return kind === 'choice';
+function remainsValidWhilePending(action: SignedAction): boolean {
+  // Question controls are bound to a live terminal snapshot and rechecked by the daemon.
+  return action.kind === 'choice'
+    || (action.kind === 'manual' && action.interactionKind === 'question' && Boolean(action.questionId));
 }
 
 export class ActionSigner {
@@ -49,14 +52,14 @@ export class ActionSigner {
     this.prune(now);
     if (!isSignedAction(value)
       || (expectedChatId && value.chatId !== expectedChatId)
-      || (!remainsValidWhilePending(value.kind) && value.expiresAt < now)
+      || (!remainsValidWhilePending(value) && value.expiresAt < now)
       || this.usedNonces.has(value.nonce)) return undefined;
     const expected = Buffer.from(this.mac(withoutSignature(value)), 'base64url');
     const actual = Buffer.from(value.sig, 'base64url');
     if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return undefined;
     this.usedNonces.set(
       value.nonce,
-      remainsValidWhilePending(value.kind) ? Math.max(value.expiresAt, now + APPROVAL_NONCE_RETENTION_MS) : value.expiresAt,
+      remainsValidWhilePending(value) ? Math.max(value.expiresAt, now + PENDING_NONCE_RETENTION_MS) : value.expiresAt,
     );
     return value;
   }
@@ -77,6 +80,7 @@ export class ActionSigner {
       value.chatId,
       value.nonce,
       value.expiresAt,
+      ...(value.questionId ? [value.questionId] : []),
     ]);
     return createHmac('sha256', this.secret).update(canonical).digest('base64url');
   }
@@ -104,6 +108,8 @@ function isSignedAction(value: unknown): value is SignedAction {
     && (item.kind !== 'manual' || (typeof item.sessionId === 'string'
       && (item.manualMode === 'explicit' || item.manualMode === 'fallback')))
     && (item.snapshotId === undefined || typeof item.snapshotId === 'string')
+    && (item.questionId === undefined || (item.kind === 'manual' && item.interactionKind === 'question'
+      && typeof item.questionId === 'string' && item.questionId.length > 0))
     && (item.page === undefined || (typeof item.page === 'number' && Number.isInteger(item.page) && item.page >= 0))
     && (item.kind !== 'session-page' || typeof item.page === 'number')
     && ((item.kind !== 'session-stop' && item.kind !== 'session-start-error'

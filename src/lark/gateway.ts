@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   createLarkChannel,
   type CardActionEvent,
@@ -21,6 +22,9 @@ import {
   handledActionCard,
   interactionInputCard,
   manualControlCard,
+  manualFormName,
+  manualTarget,
+  supersededManualCard,
   MANUAL_SUBMIT_ACTION,
   MANUAL_TYPE_ACTION,
   SESSION_CREATE_SUBMIT_ACTION,
@@ -45,7 +49,7 @@ export interface LarkGatewayHandler {
 }
 
 export type LarkActionResult =
-  | { type: 'error'; content: string }
+  | { type: 'error'; content: string; notifyIfRetired?: boolean }
   | { type: 'success'; content: string }
   | { type: 'awaiting-input'; content: string; agent: AgentId; label: string }
   | { type: 'refresh'; content: string; screen: ScreenDetection; paneId: string; agent: AgentId }
@@ -70,6 +74,8 @@ export interface RemoteGateway {
   updateChoice(messageId: string, chatId: string, paneId: string, screen: ScreenDetection, agent: AgentId): Promise<unknown>;
   completeChoiceInput(messageId: string, action: SignedAction, content: string): Promise<unknown>;
   sendManual(chatId: string, view: ManualControlView): Promise<unknown>;
+  isCurrentManualCard?(event: CardActionEvent, action: SignedAction): boolean;
+  syncManualQuestion?(chatId: string, sessionId: string, questionId?: string): void;
   sendStatus(chatId: string, status: RuntimeStatus): Promise<unknown>;
   sendSessionPicker(chatId: string, sessions: ManagedSession[], activeSessionId?: string): Promise<unknown>;
   sendResumePicker(chatId: string, session: ManagedSession, picker: ResumePickerView): Promise<unknown>;
@@ -81,11 +87,30 @@ export interface RemoteGateway {
 
 export type GatewayFactory = (config: AppConfig, secrets: AppSecrets, handler: LarkGatewayHandler) => RemoteGateway;
 
+interface ManualCardIssue {
+  sequence: number;
+  snapshotId: string;
+}
+
+function manualCardKey(chatId: string, sessionId: string): string {
+  return JSON.stringify([chatId, sessionId]);
+}
+
+function isManualCallback(action: SignedAction): boolean {
+  // Startup remotes can also contain session and resume-picker controls.
+  return action.kind === 'manual' || Boolean(action.snapshotId?.startsWith('manual:'));
+}
+
 export class LarkGateway implements RemoteGateway {
   private readonly channel: LarkChannel;
   private readonly signer: ActionSigner;
   private readonly formActions = new Map<string, Map<string, SignedAction>>();
   private readonly formActionsInFlight = new Set<string>();
+  private manualSequence = 0;
+  private readonly manualCards = new Map<string, ManualCardIssue & {
+    messageId: string; active: boolean; questionId?: string;
+  }>();
+  private readonly pendingQuestions = new Map<string, string>();
   private readonly processingReactions = new Map<string, {
     messageId: string;
     reactionId: string;
@@ -118,11 +143,22 @@ export class LarkGateway implements RemoteGateway {
         if (this.formActionsInFlight.has(event.messageId)) {
           return { toast: { type: 'warning', content: '操作正在处理中，请稍候。' } };
         }
+        // A previous form or a duplicate button can arrive after the same card
+        // has been updated in place. Leave the current question usable.
+        const questionCard = [...this.manualCards.values()].some((card) => card.questionId && card.messageId === event.messageId);
+        if (questionCard
+          || /^(?:type|submit)_[a-f0-9]{24}$/.test(event.action.name ?? '')) {
+          return { toast: { type: 'warning', content: '旧操作已失效，请核对当前问题或发送 /manual 获取最新卡片。' } };
+        }
         console.error(`[lca] card action rejected: signature or mapping invalid for message=${event.messageId}`);
         void this.markExpiredCard(event);
         return { toast: { type: 'error', content: '卡片或按钮已失效，请获取最新卡片。' } };
       }
-      if (event.action.formValue || action.kind === 'manual' || action.kind === 'session-create'
+      if (isManualCallback(action) && !this.isCurrentManualCard(event, action)) {
+        console.error(`[lca] rejected obsolete manual control: message=${event.messageId}`);
+        return { toast: { type: 'warning', content: '遥控卡已失效，请使用最新卡片或发送 /manual。' } };
+      }
+      if (event.action.formValue || isManualCallback(action) || action.kind === 'session-create'
         || action.kind === 'startup-conflict' || action.kind === 'resume-picker'
         || action.kind === 'session-stop' || action.kind === 'session-start-error') {
         if (this.formActionsInFlight.has(event.messageId)) {
@@ -144,10 +180,12 @@ export class LarkGateway implements RemoteGateway {
         };
       }
       if (result.type === 'manual') {
-        this.rememberManualFormActions(event.messageId, event.chatId, result.view);
+        const issue = this.newManualIssue();
+        const card = manualControlCard(event.chatId, result.view, this.signer, issue.snapshotId);
+        this.activateManualCard(event.messageId, event.chatId, result.view, issue);
         return {
           toast: { type: 'success', content: result.content },
-          card: { type: 'raw', data: manualControlCard(event.chatId, result.view, this.signer) },
+          card: { type: 'raw', data: card },
         };
       }
       if (result.type === 'refresh') {
@@ -211,6 +249,18 @@ export class LarkGateway implements RemoteGateway {
         await this.updateCardAfterAction(event.messageId, sessionCreateProgressCard());
       }
       const result = await this.handler.onAction(event, action);
+      // A replacement can win while the terminal is repainting. Never let the
+      // response to an old refresh make its message interactive again.
+      const source = this.currentManualCard(event, action);
+      if (isManualCallback(action) && !source) {
+        // The old card can no longer show why a queued submission was stopped.
+        if (result.type === 'error' && result.notifyIfRetired) await this.sendMessage(event.chatId, { text: result.content });
+        return;
+      }
+      if (source && result.type !== 'manual' && result.type !== 'error') {
+        source.active = false;
+        this.formActions.delete(event.messageId);
+      }
       if (result.type === 'error') {
         if (action.kind === 'session-create') {
           await this.updateCardAfterAction(
@@ -292,8 +342,14 @@ export class LarkGateway implements RemoteGateway {
       }
       if (result.type === 'manual') {
         if (result.view.session.startupRecovery) resumeDeliverySession = result.view.session;
-        await this.updateCardAfterAction(event.messageId, manualControlCard(event.chatId, result.view, this.signer));
-        this.rememberManualFormActions(event.messageId, event.chatId, result.view);
+        if (source?.questionId && source.questionId !== result.view.screen.questionId) {
+          source.active = false;
+          this.retireManualCard(event.messageId, true);
+          return;
+        }
+        const issue = source ?? this.newManualIssue();
+        await this.updateCardAfterAction(event.messageId, manualControlCard(event.chatId, result.view, this.signer, issue.snapshotId));
+        this.activateManualCard(event.messageId, event.chatId, result.view, issue);
         return;
       }
       if (result.type === 'awaiting-input') {
@@ -315,7 +371,9 @@ export class LarkGateway implements RemoteGateway {
           ? `Session「${resumeDeliverySession.id}」终端已保留，卡片同步失败：${detail}。请通过 /sessions 连接，再发送 /manual。`
           : action.kind === 'session-create'
           ? `新建 Session 表单打开失败：${detail}。请重新发送 /sessions，或直接使用 /start 命令。`
-          : `卡片操作同步失败：${detail}`,
+          : action.kind === 'manual'
+            ? '遥控卡更新失败，操作可能已执行。请发送 /manual 确认当前画面再继续。'
+            : `卡片操作同步失败：${detail}`,
       }).catch(() => undefined);
     }
   }
@@ -343,7 +401,7 @@ export class LarkGateway implements RemoteGateway {
       const detail = cardErrorDetail(error);
       console.error(`[lca] failed to mark expired card: message=${event.messageId} detail=${detail}`);
       await this.sendMessage(event.chatId, {
-        text: '卡片或按钮已失效，请重新发送对应命令获取最新卡片；Session 相关操作可发送 /sessions。',
+        text: '卡片或按钮已失效，请重新发送对应命令获取最新卡片。终端操作可发送 /manual，Session 相关操作可发送 /sessions。',
       }).catch(() => undefined);
     }
   }
@@ -402,29 +460,86 @@ export class LarkGateway implements RemoteGateway {
   }
 
   async sendManual(chatId: string, view: ManualControlView): Promise<unknown> {
-    const result = await this.sendMessage(chatId, { card: manualControlCard(chatId, view, this.signer) });
-    this.rememberManualFormActions(result.messageId, chatId, view);
+    const issue = this.newManualIssue();
+    const result = await this.sendMessage(chatId, { card: manualControlCard(chatId, view, this.signer, issue.snapshotId) });
+    this.activateManualCard(result.messageId, chatId, view, issue);
     return result;
   }
 
-  private rememberManualFormActions(messageId: string, chatId: string, view: ManualControlView): void {
-    if (view.state === 'recovered' || view.state === 'exited') {
+  isCurrentManualCard(event: CardActionEvent, action: SignedAction): boolean {
+    return Boolean(this.currentManualCard(event, action));
+  }
+
+  syncManualQuestion(chatId: string, sessionId: string, questionId?: string): void {
+    const key = manualCardKey(chatId, sessionId);
+    if (questionId) this.pendingQuestions.set(key, questionId);
+    else this.pendingQuestions.delete(key);
+    const current = this.manualCards.get(key);
+    if (current?.active && current.questionId && current.questionId !== questionId) {
+      // Revoke callbacks synchronously, even if the message edit is delayed or fails.
+      current.active = false;
+      this.retireManualCard(current.messageId, true);
+    }
+  }
+
+  private currentManualCard(event: CardActionEvent, action: SignedAction) {
+    if (event.chatId !== action.chatId || !action.sessionId || !action.snapshotId) return undefined;
+    const current = this.manualCards.get(manualCardKey(event.chatId, action.sessionId));
+    return current?.active && current.messageId === event.messageId && current.snapshotId === action.snapshotId
+      && current.questionId === action.questionId
+      ? current : undefined;
+  }
+
+  private newManualIssue(): ManualCardIssue {
+    return { sequence: ++this.manualSequence, snapshotId: `manual:${randomUUID()}` };
+  }
+
+  private retireManualCard(messageId: string, questionEnded = false): void {
+    this.formActions.delete(messageId);
+    // Removing the buttons is best effort. The callback check is authoritative
+    // even if the old message can no longer be edited by Feishu.
+    void this.updateCardAfterAction(messageId, supersededManualCard(questionEnded)).catch((error) => {
+      console.error(`[lca] could not disable old remote: message=${messageId} detail=${cardErrorDetail(error)}`);
+    });
+  }
+
+  private activateManualCard(messageId: string, chatId: string, view: ManualControlView, issue: ManualCardIssue): void {
+    const key = manualCardKey(chatId, view.session.id);
+    const previous = this.manualCards.get(key);
+    const target = manualTarget(view.session, view.screen);
+    const questionEnded = Boolean(target.questionId && this.pendingQuestions.get(key) !== target.questionId);
+    // Only a successful send can replace the current card. A slow earlier send
+    // or in-place update must not reverse the order in which cards were issued.
+    if (previous && (previous.sequence > issue.sequence || (previous.sequence === issue.sequence && !previous.active))) {
+      this.retireManualCard(messageId, questionEnded);
+      return;
+    }
+    // Even a question that ended during delivery supersedes older remotes.
+    // Keep the new sequence inactive so a late update can't restore either one.
+    const active = !questionEnded && view.state !== 'recovered' && view.state !== 'exited';
+    this.manualCards.set(key, { ...issue, messageId, active, questionId: target.questionId });
+    if (previous?.active && previous.messageId !== messageId) this.retireManualCard(previous.messageId);
+    if (questionEnded) {
+      this.retireManualCard(messageId, true);
+      return;
+    }
+    if (!active || view.screen.asyncQuestion?.mode === 'collapsed') {
       this.formActions.delete(messageId);
       return;
     }
     const common = {
       kind: 'manual' as const,
       sessionId: view.session.id,
+      snapshotId: issue.snapshotId,
       manualMode: view.mode ?? 'fallback',
       agent: view.session.agent,
       paneId: view.session.paneId,
-      fingerprint: view.screen.fingerprint,
+      ...target,
       chatId,
     };
-    this.formActions.set(messageId, new Map([
-      [MANUAL_TYPE_ACTION, this.signer.sign({ ...common, action: MANUAL_TYPE_ACTION }, 10 * 60_000)],
-      [MANUAL_SUBMIT_ACTION, this.signer.sign({ ...common, action: MANUAL_SUBMIT_ACTION }, 10 * 60_000)],
-    ]));
+    this.formActions.set(messageId, new Map([MANUAL_TYPE_ACTION, MANUAL_SUBMIT_ACTION].map((action) => [
+      manualFormName(action, target), this.signer.sign({ ...common, action }, 10 * 60_000),
+    ])));
   }
 
   private rememberSessionCreateFormActions(messageId: string, chatId: string, view: SessionCreateView): void {

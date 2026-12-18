@@ -1,10 +1,12 @@
 import { loginAgent } from './autostart.js';
 import { launchMaintenance, readUpdateStatus } from '../update/manager.js';
+import { trackPendingQuestion, type PendingQuestion } from './pending-question.js';
 import { appendFile, chmod, open, readFile, rm } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { basename } from 'node:path';
 import { runFile } from '../platform/process.js';
 import type { ScreenDetection } from '../screen/detector.js';
+import { sameInputTarget } from '../screen/input-target.js';
 import { tailScreen } from '../screen/normalize.js';
 import { AppStore, createBindCode, hashBindCode } from '../core/store.js';
 import type { AppConfig, ManagedSession, SessionExitEvent, SessionState } from '../core/model.js';
@@ -16,7 +18,7 @@ import { SessionStartCoordinator, type SessionStartContext, type SessionStartSou
 import { SessionReconciler } from '../session/reconciler.js';
 import { resolveNativeAgentSessionId } from '../session/native-session.js';
 import { newSessionPromptReady, startupProgress, startupRollbackTarget } from '../session/startup-recovery.js';
-import { TmuxController } from '../tmux/controller.js';
+import { TmuxController, type TextWriteGuard } from '../tmux/controller.js';
 import type { DaemonRequest, DaemonResult, RuntimeSessionStatus, RuntimeStatus } from './protocol.js';
 import { getAgentAdapter } from '../agents/registry.js';
 import type { AgentId, AgentResume, AgentSessionStartedCandidate, TurnCompleteCandidate } from '../agents/types.js';
@@ -36,6 +38,7 @@ import {
   SESSION_CREATE_RESUME_FIELD,
   choiceFormFieldName,
   inlineInputName,
+  manualTarget,
   type ManualControlState,
   type ManualControlView,
 } from '../lark/cards.js';
@@ -43,6 +46,7 @@ import { parseStartCommand } from '../lark/start-command.js';
 import { normalizeAgentId } from '../agents/types.js';
 import { parseResumePicker, type ResumePickerView } from '../screen/resume-picker.js';
 import { startupTerminalExcerpt } from '../terminal/startup-error.js';
+import { MANUAL_KEYS, manualTmuxKey } from '../terminal/manual-keys.js';
 import { discoverWorkspaces } from '../workspace/discovery.js';
 import { rememberRecentWorkspace } from '../workspace/recent.js';
 import { WorkspaceSnapshotStore, type WorkspaceSnapshot } from '../workspace/snapshot.js';
@@ -51,6 +55,14 @@ import {
   type SessionCreateDraft,
   type SessionCreateView,
 } from '../workspace/session-create.js';
+
+class ManualSubmitCancelled extends Error {
+  constructor(step: 'paste' | 'enter', readonly screen?: ScreenDetection) {
+    super(step === 'paste'
+      ? '无法确认原输入位置，未粘贴文字，也未发送 Enter。请发送 /manual 核对当前画面。'
+      : '已粘贴文字，但无法确认仍在原输入位置，未发送 Enter。请核对终端内容，避免重复输入。');
+  }
+}
 
 export class AssistantDaemon {
   private config!: AppConfig;
@@ -74,6 +86,7 @@ export class AssistantDaemon {
   private readonly unresolvedNotified = new Set<string>();
   private unresolvedLastSentAt = new Map<string, number>();
   private lastSessionDiscoverAt = 0;
+  private pendingQuestion?: PendingQuestion;
   private readonly closedManualCards = new Set<string>();
   private readonly pendingAgentSessionClaims = new Map<string, AgentSessionStartedCandidate>();
   private readonly pendingResumePickers = new Map<string, StartSessionRequest>();
@@ -591,6 +604,7 @@ export class AssistantDaemon {
     if (!session) return { ok: false, error: 'no active managed session' };
     await this.poll();
     if (this.screen?.state === 'approval') return { ok: false, error: 'approval is pending' };
+    if (this.screen?.asyncQuestion) return { ok: false, error: '当前有待答问题，请使用 /manual 处理。' };
     if (this.screen?.hasDraftInput) return { ok: false, error: 'local draft input detected' };
     if (!this.screen || this.screen.state === 'unknown') return { ok: false, error: 'screen state is unknown' };
     this.clearPendingCompletion();
@@ -739,6 +753,7 @@ export class AssistantDaemon {
       else {
         try {
           await this.gateway?.sendManual(message.chatId, view);
+          if (this.pendingQuestion && this.pendingQuestion.id === view.screen.questionId) this.pendingQuestion.delivered = true;
           await this.log(`command handled: message=${message.messageId} command=manual`);
         } catch (error) {
           await this.log(`manual card failed: ${errorMessage(error)}`);
@@ -750,22 +765,28 @@ export class AssistantDaemon {
       }
       return;
     }
-    const manualKey = text.match(/^\/key\s+(up|down|left|right|enter|esc|tab|space|backspace|ctrl-c)$/i)?.[1];
-    if (manualKey) {
+    const manualKey = text.match(/^\/key\s+(\S+)$/i)?.[1]?.toLowerCase().replace('+', '-');
+    if (manualKey && Object.hasOwn(MANUAL_KEYS, manualKey)) {
       await this.executeManualCommand(message.chatId, `按键 ${manualKey}`, async (session) => {
+        if (this.pendingQuestion && getAgentAdapter(session.agent).questionShortcuts?.some(
+          ({ action, reveal }) => action === manualKey && reveal,
+        )) {
+          this.pendingQuestion.revealAttempted = true;
+        }
         await this.tmux.sendKey(session.paneId, manualTmuxKey(manualKey));
       });
       return;
     }
     if (text.startsWith('/key')) {
-      await this.gateway?.sendText(message.chatId, '用法：/key up|down|left|right|enter|esc|tab|space|backspace|ctrl-c');
+      await this.gateway?.sendText(message.chatId, `用法：/key ${Object.keys(MANUAL_KEYS).join('|')}`);
       return;
     }
     const typeMatch = text.match(/^\/(type|submit)\s+([\s\S]+)$/);
     if (typeMatch?.[1] && typeMatch[2]?.trim()) {
       const submit = typeMatch[1] === 'submit';
-      await this.executeManualCommand(message.chatId, submit ? '输入并提交' : '仅输入', async (session) => {
-        await this.tmux.sendText(session.paneId, typeMatch[2] as string, submit);
+      await this.executeManualCommand(message.chatId, submit ? '输入并提交' : '仅输入', async (session, screen) => {
+        if (submit) await this.submitManualText(session, screen, typeMatch[2]!);
+        else await this.tmux.sendText(session.paneId, typeMatch[2]!, false);
       });
       return;
     }
@@ -815,6 +836,7 @@ export class AssistantDaemon {
       return;
     }
     if (text === '/detach') {
+      this.setPendingQuestion(undefined);
       this.pendingMessages.length = 0;
       this.pendingInteractionInput = undefined;
       this.unresolvedCandidate = undefined;
@@ -952,6 +974,7 @@ export class AssistantDaemon {
 
   private shouldQueueMessage(): boolean {
     return !this.screen
+      || Boolean(this.screen.asyncQuestion)
       || this.screen.state === 'approval'
       || this.screen.state === 'unknown'
       || this.screen.state === 'failed'
@@ -1068,7 +1091,15 @@ export class AssistantDaemon {
       return { type: 'session-created', content: remoteStartSuccess(result.session), session: result.session };
     }
     if (action.kind === 'manual') {
-      return this.withInteractionNotificationsSuppressed(() => this.handleManualAction(action, event));
+      const wasCurrentQuestion = action.questionId && action.questionId === this.pendingQuestion?.id;
+      const result = await this.withInteractionNotificationsSuppressed(() => this.handleManualAction(action, event));
+      // Polls during manual input suppress notifications. The next question or
+      // approval needs its own card when the previous one has been retired.
+      if (wasCurrentQuestion && this.screen && this.screen.questionId !== action.questionId
+        && !this.pendingQuestion?.delivered && safeStructuredInteraction(this.screen)) {
+        this.previousScreen = undefined;
+      }
+      return result;
     }
     await this.poll();
     const session = this.activeSession();
@@ -1086,6 +1117,15 @@ export class AssistantDaemon {
 
   private async handleManualAction(action: SignedAction, event: CardActionEvent): Promise<LarkActionResult> {
     await this.poll();
+    // Refresh may update the focus or draft of the original question, but
+    // must never turn an old question card into a new terminal remote.
+    if (action.questionId && action.questionId !== this.screen?.questionId) {
+      return { type: 'error', content: '原问题已结束或已切换，遥控卡已失效。请使用最新卡片或发送 /manual。' };
+    }
+    // A new /manual may have completed while we were reading the terminal.
+    if (this.gateway?.isCurrentManualCard?.(event, action) === false) {
+      return { type: 'error', content: '遥控卡已失效，未执行操作。请使用最新卡片或发送 /manual。' };
+    }
     const interrupted = action.sessionId ? this.state.sessions?.[action.sessionId] : undefined;
     if (interrupted?.startupRecovery?.phase === 'interrupted') {
       return this.handleInterruptedStartupAction(interrupted, action);
@@ -1101,7 +1141,9 @@ export class AssistantDaemon {
         view: this.manualView(session, screen, 'exited', undefined, '结束遥控', action.manualMode),
       };
     }
-    if (action.action !== 'refresh' && action.fingerprint !== screen.fingerprint) {
+    const target = manualTarget(session, screen);
+    if (action.action !== 'refresh' && (action.fingerprint !== target.fingerprint
+      || (action.interactionKind === 'question' && target.interactionKind !== 'question'))) {
       return {
         type: 'manual', content: '终端画面已变化，旧操作未执行。',
         view: this.manualView(session, screen, 'stale', '请确认最新终端画面后重试。', undefined, action.manualMode),
@@ -1120,6 +1162,10 @@ export class AssistantDaemon {
         view: this.manualView(session, screen, 'exited', undefined, '结束遥控', action.manualMode),
       };
     }
+    if (screen.asyncQuestion?.mode === 'collapsed' && action.action !== 'refresh'
+      && !getAgentAdapter(session.agent).questionShortcuts?.some(({ action: key }) => key === action.action)) {
+      return { type: 'manual', content: '请先展开问题。', view: this.manualView(session, screen, 'active', undefined, undefined, action.manualMode) };
+    }
     let operation = '刷新终端输出';
     try {
       if (action.action === 'type' || action.action === 'submit') {
@@ -1127,7 +1173,8 @@ export class AssistantDaemon {
         if (typeof value !== 'string' || !value.trim()) return { type: 'error', content: '请输入要发送到终端的文本。' };
         const submit = action.action === 'submit';
         operation = submit ? '输入文本并提交' : '仅输入文本';
-        await this.tmux.sendText(session.paneId, value, submit);
+        if (submit) await this.submitManualText(session, screen, value, { event, action });
+        else await this.tmux.sendText(session.paneId, value, false);
       } else if (action.action !== 'refresh') {
         const key = manualTmuxKey(action.action);
         operation = `按键 ${action.action}`;
@@ -1136,12 +1183,31 @@ export class AssistantDaemon {
       if (action.action === 'refresh') await this.poll();
       else await this.settleManualScreen();
     } catch (error) {
+      if (error instanceof ManualSubmitCancelled) {
+        if (!error.screen || error.screen.questionId !== action.questionId
+          || this.gateway?.isCurrentManualCard?.(event, action) === false) {
+          return {
+            type: 'error', content: error.message,
+            notifyIfRetired: event.chatId === this.state.boundChatId && event.operator.openId === this.state.ownerOpenId,
+          };
+        }
+        return {
+          type: 'manual', content: error.message,
+          view: this.manualView(session, error.screen, 'error', error.message, '已取消自动提交', action.manualMode),
+        };
+      }
       await this.poll().catch(() => undefined);
+      if (action.questionId && action.questionId !== this.screen?.questionId) {
+        return { type: 'error', content: '无法再确认原问题，遥控卡已失效。请发送 /manual 查看。' };
+      }
       const current = this.screen ?? screen;
       return {
         type: 'manual', content: '手动操作失败。',
         view: this.manualView(session, current, 'error', errorMessage(error), operation, action.manualMode),
       };
+    }
+    if (action.questionId && action.questionId !== this.screen?.questionId) {
+      return { type: 'success', content: `${operation}已执行，原问题已结束或已切换。` };
     }
     const current = this.screen ?? screen;
     const latest = this.state.sessions?.[session.id];
@@ -1155,8 +1221,17 @@ export class AssistantDaemon {
         ? { type: 'session-created', content: remoteStartSuccess(latest), session: latest }
         : { type: 'error', content: '启动终端已退出，请查看 /sessions。' };
     }
+    if (this.pendingQuestion && current.questionId === this.pendingQuestion.id) this.pendingQuestion.delivered = true;
     if (!latest?.startupRecovery && action.manualMode !== 'explicit' && safeStructuredInteraction(current)) {
-      await this.gateway?.sendChoice(event.chatId, session.paneId, current, session.agent);
+      try {
+        await this.gateway?.sendChoice(event.chatId, session.paneId, current, session.agent);
+      } catch (error) {
+        await this.log(`choice card recovery failed: ${errorMessage(error)}`);
+        return {
+          type: 'manual', content: '选项卡发送失败，可继续使用遥控卡。',
+          view: this.manualView(session, current, 'active', '选项卡发送失败，可继续手动操作。', operation, 'explicit'),
+        };
+      }
       return {
         type: 'manual', content: '已恢复结构化识别。',
         view: this.manualView(session, current, 'recovered', undefined, operation, action.manualMode),
@@ -1420,6 +1495,51 @@ export class AssistantDaemon {
     return this.manualView(session, this.screen, 'active', undefined, undefined, 'explicit');
   }
 
+  private async submitManualText(
+    session: ManagedSession,
+    original: ScreenDetection,
+    value: string,
+    card?: { event: CardActionEvent; action: SignedAction },
+  ): Promise<void> {
+    const { id, paneId, agent, agentSessionId } = session;
+    const startupPhase = session.startupRecovery?.phase;
+    const { connectionRevision } = this.state;
+    const boundChatId = card?.event.chatId ?? this.state.boundChatId;
+    const ownerOpenId = card?.event.operator.openId ?? this.state.ownerOpenId;
+    const stillCurrent = () => {
+      const active = this.activeSession();
+      return !this.closing && active?.id === id && active.paneId === paneId && active.agent === agent
+        && (!agentSessionId || active.agentSessionId === agentSessionId)
+        && active.startupRecovery?.phase === startupPhase && this.state.connectionRevision === connectionRevision
+        && this.state.boundChatId === boundChatId && this.state.ownerOpenId === ownerOpenId
+        && (!card || this.gateway?.isCurrentManualCard?.(card.event, card.action) !== false);
+    };
+    let processId: number | undefined;
+    const guard: TextWriteGuard = async (step) => {
+      if (!stillCurrent()) throw new ManualSubmitCancelled(step);
+      // Never call poll() from the tmux write queue. It can reveal a prompt,
+      // flush pending messages and wait for another write on this very queue.
+      const pane = await this.tmux.inspect(paneId).catch(() => undefined);
+      if (!pane || pane.dead || !stillCurrent() || (step === 'enter' && pane.pid !== processId)) {
+        throw new ManualSubmitCancelled(step);
+      }
+      processId = pane.pid;
+      const raw = await this.tmux.capture(paneId, 160).catch(() => undefined);
+      if (raw === undefined || !stillCurrent()) throw new ManualSubmitCancelled(step);
+      this.updateScreen(getAgentAdapter(agent).detectScreen(raw, true, { x: pane.cursorX, y: pane.cursorY }));
+      const current = this.screen;
+      // An unrecognized but unchanged manual screen may accept text. Automatic
+      // Enter always requires a positively identified destination.
+      const unchanged = step === 'paste' && original.fingerprint === current?.fingerprint
+        && original.questionId === current.questionId && original.state === current.state
+        && !original.interaction && original.state !== 'failed' && original.state !== 'exited';
+      if (!current || !stillCurrent() || (!unchanged && !sameInputTarget(original, current))) {
+        throw new ManualSubmitCancelled(step, current);
+      }
+    };
+    await this.tmux.sendText(paneId, value, true, guard);
+  }
+
   private async settleManualScreen(): Promise<void> {
     let previousFingerprint: string | undefined;
     const deadline = Date.now() + 900;
@@ -1443,7 +1563,7 @@ export class AssistantDaemon {
     return {
       session,
       screen,
-      output: tailScreen(screen.normalized, 40),
+      output: screen.asyncQuestion ? screen.evidence.join('\n') : tailScreen(screen.normalized, 40),
       capturedAt: new Date(),
       state,
       notice: notice ?? (session.startupRecovery ? `终端已连接，${startupProgress(session)}。可手动处理提示，或取消创建。` : undefined),
@@ -1629,16 +1749,18 @@ export class AssistantDaemon {
   private async executeManualCommand(
     chatId: string,
     operation: string,
-    execute: (session: ManagedSession) => Promise<void>,
+    execute: (session: ManagedSession, screen: ScreenDetection) => Promise<void>,
   ): Promise<void> {
-    await this.poll();
+    const owner = this.state.ownerOpenId;
+    await this.withInteractionNotificationsSuppressed(() => this.poll());
+    if (this.state.boundChatId !== chatId || this.state.ownerOpenId !== owner) return;
     const session = this.activeSession();
     if (!session || !this.screen || this.screen.state === 'exited') {
       await this.gateway?.sendText(chatId, '当前没有可遥控的 active tmux session。');
       return;
     }
     try {
-      await execute(session);
+      await execute(session, this.screen);
       await new Promise((resolve) => setTimeout(resolve, 120));
       await this.poll();
       const output = this.screen ? tailScreen(this.screen.normalized, 60) : '无法读取最新终端画面。';
@@ -1655,12 +1777,12 @@ export class AssistantDaemon {
       return this.handleToggleFormSubmit(action, session, event.action.formValue);
     }
     const before = this.screen?.interaction;
+    if (!before || (before.revision ?? this.screen?.fingerprint) !== action.fingerprint || before.kind !== action.interactionKind) {
+      return { type: 'error', content: '终端问题已变化，旧操作未执行。请使用最新卡片或发送 /manual。' };
+    }
     const target = this.screen?.actions.find(({ key }) => key === action.action);
-    const fingerprint = before?.revision ?? this.screen?.fingerprint ?? action.fingerprint;
     const customAlreadySelected = target?.role === 'custom-input'
-      && (target.marker === 'checked' || target.marker === 'selected')
-      && fingerprint === action.fingerprint
-      && before?.kind === action.interactionKind;
+      && (target.marker === 'checked' || target.marker === 'selected');
     const opensEditor = target?.role === 'custom-input' && target.editor;
     let result: DaemonResult;
     if (customAlreadySelected) {
@@ -1671,7 +1793,7 @@ export class AssistantDaemon {
       if (opensEditor.openKey) await this.tmux.sendKey(session.paneId, opensEditor.openKey);
       result = { ok: true, value: `继续填写：${target.label}` };
     } else {
-      result = await this.submitChoice(action.action, fingerprint, action.interactionKind);
+      result = await this.submitChoice(action.action, action.fingerprint, action.interactionKind);
     }
     if (!result.ok) return { type: 'error', content: result.error };
     if (before?.semantics?.activation === 'toggle' && target?.role === 'answer') {
@@ -1994,6 +2116,7 @@ export class AssistantDaemon {
       updatedAt: Date.now(),
     };
     if (wasActive) {
+      this.setPendingQuestion(undefined);
       this.screen = undefined;
       this.previousScreen = undefined;
       this.completedEvents.clear();
@@ -2053,6 +2176,7 @@ export class AssistantDaemon {
   }
 
   private async resetOwner(): Promise<DaemonResult> {
+    this.setPendingQuestion(undefined);
     this.pendingMessages.length = 0;
     this.pendingInteractionInput = undefined;
     this.unresolvedCandidate = undefined;
@@ -2071,6 +2195,7 @@ export class AssistantDaemon {
   private async rotateBindCode(): Promise<DaemonResult> {
     if (Object.keys(this.state.sessions ?? {}).length === 0) return { ok: false, error: 'no managed coding-agent session is running' };
     const bindCode = createBindCode();
+    this.setPendingQuestion(undefined);
     this.state = {
       ...this.state,
       boundChatId: undefined,
@@ -2113,6 +2238,7 @@ export class AssistantDaemon {
       return;
     }
     const pane = await this.tmux.inspect(paneId);
+    if (this.activeSession()?.paneId !== paneId) return;
     const adapter = getAgentAdapter(session.agent);
     if (!pane || pane.dead) {
       this.updateScreen(adapter.detectScreen('', false));
@@ -2123,7 +2249,10 @@ export class AssistantDaemon {
       return;
     }
     const raw = await this.tmux.capture(paneId, 160);
+    if (this.activeSession()?.paneId !== paneId) return;
     this.updateScreen(adapter.detectScreen(raw, true, { x: pane.cursorX, y: pane.cursorY }));
+    await this.maybeRevealAsyncQuestion(session);
+    if (this.activeSession()?.paneId !== paneId) return;
     await this.notifyTransition();
     await this.maybeNotifyUnresolved();
     await this.maybeNotifyCompletion();
@@ -2133,35 +2262,63 @@ export class AssistantDaemon {
     await this.refreshNativeAgentSessionClaimsThrottled();
   }
 
+  private async maybeRevealAsyncQuestion(session: ManagedSession): Promise<void> {
+    const question = this.pendingQuestion;
+    const editor = this.screen?.asyncQuestion;
+    if (!question || editor?.mode !== 'collapsed' || question.revealAttempted || question.delivered
+      || this.interactionNotificationsSuppressed > 0 || !this.gateway || !this.state.boundChatId
+      || session.startupRecovery || this.pendingResumePickers?.has(session.id)) return;
+    question.revealAttempted = true;
+    try {
+      await this.tmux.sendKey(session.paneId, editor.key);
+      // Capture the editor in the same poll. A folded queue still gets the
+      // retry button, but a withdrawn question must not be sent from history.
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const raw = await this.tmux.capture(session.paneId, 160);
+      if (this.pendingQuestion !== question || this.activeSession()?.paneId !== session.paneId) return;
+      const updated = getAgentAdapter(session.agent).detectScreen(raw, true);
+      this.updateScreen(updated);
+    } catch (error) {
+      await this.log(`async question reveal failed: session=${session.id} pane=${session.paneId} error=${errorMessage(error)}`);
+    }
+  }
+
   private async notifyTransition(): Promise<void> {
     const current = this.screen;
     const previous = this.previousScreen;
     this.previousScreen = current;
     const session = this.activeSession();
-    if (!current || !session || !this.gateway) return;
+    const chatId = this.state.boundChatId;
+    if (!current || !session || !this.gateway || !chatId) return;
     const agentName = getAgentAdapter(session.agent).displayName;
     if (previous?.state === current.state && previous.fingerprint === current.fingerprint
       && selectionSnapshot(previous) === selectionSnapshot(current)) return;
     if (this.interactionNotificationsSuppressed > 0 && current.interaction) return;
     try {
-      if (!this.state.boundChatId) return;
-      if (current.interaction?.semantics && current.interaction.actionConfidence && current.interaction.actionConfidence >= 0.85
-        && current.actions.length > 0 && current.confidence >= 0.85) {
-        await this.gateway.sendChoice(this.state.boundChatId, session.paneId, current, session.agent);
+      if (safeStructuredInteraction(current)) {
+        await this.gateway.sendChoice(chatId, session.paneId, current, session.agent);
+        if (this.pendingQuestion && this.pendingQuestion.id === current.questionId) this.pendingQuestion.delivered = true;
       } else if (current.state === 'failed' && previous?.state !== 'failed') {
-        await this.gateway.sendText(this.state.boundChatId, `${agentName} 检测到失败状态，请用 /tail 查看。`);
+        await this.gateway.sendText(chatId, `${agentName} 检测到失败状态，请用 /tail 查看。`);
       } else if (current.state === 'exited' && previous?.state !== 'exited' && !session.startupRecovery) {
-        await this.gateway.sendText(this.state.boundChatId, `${agentName}/tmux pane 已退出。`);
+        await this.gateway.sendText(chatId, `${agentName}/tmux pane 已退出。`);
       }
     } catch (error) {
       await this.log(`notification failed: ${errorMessage(error)}`);
+      if (!current.questionId || this.pendingQuestion?.id !== current.questionId
+        || this.state.boundChatId !== chatId || this.activeSession()?.paneId !== session.paneId) return;
+      await this.gateway.sendManual(chatId, this.manualView(session, current, 'active',
+        '选项卡发送失败，可在此选择或输入答案。', undefined, 'explicit'))
+        .catch(() => this.gateway?.sendText(chatId, '当前有待答问题，请发送 /manual 查看。'))
+        .catch((sendError) => this.log(`question fallback failed: ${errorMessage(sendError)}`));
     }
   }
 
   private async maybeNotifyUnresolved(): Promise<void> {
     const screen = this.screen;
     const session = this.activeSession();
-    if (this.interactionNotificationsSuppressed > 0 || !screen || !session || !this.gateway || !this.state.boundChatId
+    const chatId = this.state.boundChatId;
+    if (this.interactionNotificationsSuppressed > 0 || !screen || !session || !this.gateway || !chatId
       || session.startupRecovery
       || this.pendingResumePickers?.has(session.id)
       || screen.autoManual === false
@@ -2169,36 +2326,59 @@ export class AssistantDaemon {
       this.unresolvedCandidate = undefined;
       return;
     }
+    const question = screen.asyncQuestion ? this.pendingQuestion : undefined;
     const key = `${session.id}:${session.paneId}:${screen.fingerprint}`;
-    if (this.unresolvedCandidate?.key !== key) {
-      this.unresolvedCandidate = { key, since: Date.now() };
-      return;
+    if (question) {
+      this.unresolvedCandidate = undefined;
+      if (question.delivered || question.notifying || (question.retryAt ?? 0) > Date.now()) return;
+      question.notifying = true;
+    } else {
+      if (this.unresolvedCandidate?.key !== key) {
+        this.unresolvedCandidate = { key, since: Date.now() };
+        return;
+      }
+      // Rate-limit unidentified screens only. A new pending question must
+      // reach the user even if a fallback card was just sent for this pane.
+      const now = Date.now();
+      if (now - this.unresolvedCandidate.since < 3_000 || this.unresolvedNotified.has(key)) return;
+      const cooldownKey = `${session.id}:${session.paneId}`;
+      const lastSentAt = this.unresolvedLastSentAt ??= new Map<string, number>();
+      const previous = lastSentAt.get(cooldownKey);
+      if (previous !== undefined && now - previous < 60_000) return;
+      lastSentAt.set(cooldownKey, now);
+      if (lastSentAt.size > 256) {
+        const oldest = lastSentAt.keys().next().value;
+        if (oldest !== undefined) lastSentAt.delete(oldest);
+      }
+      remember(this.unresolvedNotified, key, 256);
     }
-    if (Date.now() - this.unresolvedCandidate.since < 3_000 || this.unresolvedNotified.has(key)) return;
-    const now = Date.now();
-    const cooldownKey = `${session.id}:${session.paneId}`;
-    const lastSentAt = this.unresolvedLastSentAt ?? (this.unresolvedLastSentAt = new Map<string, number>());
-    if (now - (lastSentAt.get(cooldownKey) ?? 0) < 60_000) return;
-    lastSentAt.set(cooldownKey, now);
-    if (lastSentAt.size > 256) {
-      const oldest = lastSentAt.keys().next().value;
-      if (oldest !== undefined) lastSentAt.delete(oldest);
-    }
-    remember(this.unresolvedNotified, key, 256);
     try {
       await this.gateway.sendManual(
-        this.state.boundChatId,
-        this.manualView(session, screen, 'active', '当前终端交互无法安全识别，已自动进入手动遥控兜底。'),
+        chatId,
+        this.manualView(session, screen, 'active', question
+          ? '任务可继续执行。原题仍在时可稍后回答，或发送 /manual 重新打开遥控卡。'
+          : '当前终端交互无法安全识别，已自动进入手动遥控兜底。'),
       );
+      if (question) question.delivered = true;
       await this.log(
         `manual fallback sent: session=${session.id} agent=${session.agent} pane=${session.paneId} state=${screen.state} fingerprint=${screen.fingerprint}`,
       );
     } catch (error) {
       await this.log(`manual fallback card failed: ${errorMessage(error)}`);
+      if (this.state.boundChatId !== chatId || this.activeSession()?.paneId !== session.paneId
+        || (question && question !== this.pendingQuestion)) return;
+      if (question) {
+        const firstFailure = !question.retryAt;
+        question.retryAt = Date.now() + 10_000;
+        if (!firstFailure) return;
+      }
       await this.gateway.sendText(
-        this.state.boundChatId,
-        '当前终端交互无法安全识别，且手动遥控卡发送失败。可使用 /tail 120、/key、/type 或 /submit 处理。',
+        chatId,
+        question ? '当前有待答问题，遥控卡发送失败。请发送 /manual 重试。'
+          : '当前终端交互无法安全识别，且手动遥控卡发送失败。可使用 /tail 120、/key、/type 或 /submit 处理。',
       ).catch((sendError) => this.log(`manual fallback text failed: ${errorMessage(sendError)}`));
+    } finally {
+      if (question) question.notifying = false;
     }
   }
 
@@ -2515,7 +2695,19 @@ export class AssistantDaemon {
     }
   }
 
+  private setPendingQuestion(next: PendingQuestion | undefined): void {
+    const previous = this.pendingQuestion;
+    if (previous === next) return;
+    this.pendingQuestion = next;
+    if (previous && (previous.chatId !== next?.chatId || previous.sessionId !== next?.sessionId)) {
+      this.gateway?.syncManualQuestion?.(previous.chatId, previous.sessionId, undefined);
+    }
+    if (next) this.gateway?.syncManualQuestion?.(next.chatId, next.sessionId, next.id);
+  }
+
   private updateScreen(next: ScreenDetection): void {
+    this.setPendingQuestion(trackPendingQuestion(this.pendingQuestion, this.state.boundChatId, this.activeSession(), next));
+    if (this.pendingQuestion) next = { ...next, questionId: this.pendingQuestion.id };
     if (this.screen?.fingerprint !== next.fingerprint || this.screen.state !== next.state) {
       this.outputStableSince = Date.now();
     }
@@ -2602,6 +2794,7 @@ export class AssistantDaemon {
     this.state = result.state;
     await this.store.saveState(this.state);
     if (activeChanged) {
+      this.setPendingQuestion(undefined);
       this.screen = undefined;
       this.previousScreen = undefined;
       this.completedEvents.clear();
@@ -2681,6 +2874,7 @@ export class AssistantDaemon {
       ...this.state, activeSessionId: sessionId, connectionRevision,
       sessions: { ...this.state.sessions, [sessionId]: session }, updatedAt: Date.now(),
     };
+    this.setPendingQuestion(undefined);
     this.screen = undefined;
     this.previousScreen = undefined;
     this.completedEvents.clear();
@@ -3020,24 +3214,6 @@ function safeStructuredInteraction(screen: ScreenDetection): boolean {
     && screen.actions.length > 0
     && screen.confidence >= 0.85,
   );
-}
-
-function manualTmuxKey(value: string): string {
-  const keys: Record<string, string> = {
-    up: 'Up',
-    down: 'Down',
-    left: 'Left',
-    right: 'Right',
-    enter: 'Enter',
-    esc: 'Escape',
-    tab: 'Tab',
-    space: 'Space',
-    backspace: 'BSpace',
-    'ctrl-c': 'C-c',
-  };
-  const key = keys[value.toLowerCase()];
-  if (!key) throw new Error(`不支持的手动按键：${value}`);
-  return key;
 }
 
 function manualTimestamp(): string {

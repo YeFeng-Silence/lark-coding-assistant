@@ -3,6 +3,11 @@ export type ChoiceRisk = 'normal' | 'persistent' | 'privileged' | 'reject';
 export type ControlRole = 'answer' | 'submit' | 'custom-input' | 'chat';
 export type SelectionMarker = 'checked' | 'unchecked' | 'selected' | 'unselected';
 
+/** A question that can coexist with an agent's ongoing work. */
+export type AsyncQuestion =
+  | { mode: 'collapsed'; key: string; count?: number; hasPreview: boolean }
+  | { mode: 'expanded'; position?: number };
+
 export interface SelectionSemantics {
   cardinality: 'one' | 'many';
   activation: 'submit' | 'toggle';

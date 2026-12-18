@@ -1,5 +1,6 @@
 import type { AppConfig } from '../core/model.js';
 import type { ScreenDetection } from '../screen/detector.js';
+import type { ManualKey } from '../terminal/manual-keys.js';
 
 export const AGENT_IDS = ['codex', 'traex', 'claude'] as const;
 export type AgentId = typeof AGENT_IDS[number];
@@ -50,5 +51,12 @@ export interface AgentAdapter {
   binary(config: AppConfig): string;
   versionArgs: readonly string[];
   buildLaunchArgs(input: LaunchInput): string[];
+  /** Shortcuts available even when a queue is folded or detection is incomplete. */
+  questionShortcuts?: readonly {
+    action: ManualKey;
+    label: string;
+    expandedLabel?: string;
+    reveal?: boolean;
+  }[];
   detectScreen(raw: string, paneAlive: boolean, cursor?: { x: number; y: number }): ScreenDetection;
 }

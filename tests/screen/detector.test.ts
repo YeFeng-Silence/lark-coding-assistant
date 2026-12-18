@@ -62,6 +62,206 @@ tab to add notes | enter to submit answer | esc to interrupt`);
     ]);
   });
 
+  it('recognizes a running Codex async question and keeps its fingerprint stable', () => {
+    const question = `? Q34F | S3 (TraeX · DeepSeek) 已按你的决定记录设计问题并进入正式归档确认。是否仅归档本项目？
+  • 确认 S3 归档并允许 Helix TOS 备份本项目
+  • 确认 S3 归档，不备份项目
+  • 暂不归档`;
+    const first = detectCodexScreen(`${question}\n  ▸ 19 tool calls · Sent terminal input`);
+    const second = detectCodexScreen(`${question}\n  ▸ 23 tool calls · Still working`);
+
+    expect(first).toMatchObject({
+      state: 'input', confidence: 0.9,
+      asyncQuestion: { mode: 'collapsed', key: 'S-Left' },
+      interaction: {
+        kind: 'question',
+        title: 'Q34F | S3 (TraeX · DeepSeek) 已按你的决定记录设计问题并进入正式归档确认。是否仅归档本项目？',
+        context: [
+          'Q34F | S3 (TraeX · DeepSeek) 已按你的决定记录设计问题并进入正式归档确认。是否仅归档本项目？',
+          '• 确认 S3 归档并允许 Helix TOS 备份本项目',
+          '• 确认 S3 归档，不备份项目',
+          '• 暂不归档',
+        ],
+        actionConfidence: 0,
+      },
+      actions: [],
+    });
+    expect(first.fingerprint).toBe(second.fingerprint);
+  });
+
+  it('keeps wrapped Codex question text and options separate from running output', () => {
+    const question = `\u001b[34m? 本次只归档项目，
+  是否保留备份？\u001b[0m
+
+  • 保留备份
+    并通知我
+  • 不备份
+    ▸ 19 tool calls · Sent terminal input
+• Working (6s • esc to interrupt)`;
+    const result = detectCodexScreen(question);
+    expect(result.interaction?.context).toEqual(['本次只归档项目， 是否保留备份？', '• 保留备份 并通知我', '• 不备份']);
+    expect(result.evidence.join('\n')).not.toMatch(/tool calls|Working/);
+    expect(detectTraeScreen(question).interaction).toBeUndefined();
+    expect(detectClaudeScreen(question).interaction).toBeUndefined();
+  });
+
+  it.each(['⇧←', 'shift+←', 'Shift+Left', '⌥↑', 'alt+↑'])('recognizes the active collapsed queue with %s', (hint) => {
+    const raw = `• Working (4s • esc to interrupt)
+  ? 2 questions · 15s
+    ${hint} to answer
+› \u001b[2mAsk Codex anything\u001b[0m`;
+    const screen = detectCodexScreen(raw);
+    expect(screen.asyncQuestion).toEqual({
+      mode: 'collapsed', key: /⌥|alt/i.test(hint) ? 'M-Up' : 'S-Left', count: 2, hasPreview: false,
+    });
+    expect(screen.interaction?.kind).toBe('question');
+    expect(screen.fingerprint).toBe(detectCodexScreen(raw.replace(' · 15s', '').replace('4s', '29s')).fingerprint);
+    expect(screen.fingerprint).not.toBe(detectCodexScreen(raw.replace('2 questions', '1 question')).fingerprint);
+  });
+
+  it('uses only the open editor for manual actions and ignores background progress', () => {
+    const raw = `? Earlier question?
+  • Yes
+  • No
+    ▸ 12 tool calls · something changing
+• Working (4s • esc to interrupt)
+
+  1 of 2
+
+  选择要检查的环境
+  › 1. 测试
+    2. 预发
+    3. Other
+
+  enter submit   ⌃] skip   ⇧→ main prompt
+  ⇧← next question`;
+    const open = detectCodexScreen(raw);
+    expect(open).toMatchObject({ state: 'input', asyncQuestion: { mode: 'expanded' }, actions: [] });
+    expect(open.interaction?.title).toBe('选择要检查的环境');
+    expect(open.evidence.join('\n')).not.toMatch(/Earlier|Working|tool calls/);
+    const progress = detectCodexScreen(raw.replace('12 tool', '29 tool').replace('4s', '3m'));
+    expect(progress.fingerprint).toBe(open.fingerprint);
+    const moved = detectCodexScreen(raw.replace('› 1.', '  1.').replace('  2.', '› 2.'));
+    expect(moved.fingerprint).not.toBe(open.fingerprint);
+    expect(moved.interaction?.interactionId).toBe(open.interaction?.interactionId);
+    expect(detectCodexScreen(raw.replace('预发', '线上')).interaction?.interactionId).not.toBe(open.interaction?.interactionId);
+  });
+
+  it('identifies the free-text editor, including after a draft and when there is no question counter', () => {
+    const raw = `• Working (3s • esc to interrupt)
+
+  What branch?
+
+  Type your answer
+
+  enter submit   ctrl+] skip   shift+→ main prompt`;
+    const open = detectCodexScreen(raw);
+    const draft = detectCodexScreen(raw.replace('Type your answer', 'feature/test'));
+    expect(open.asyncQuestion?.mode).toBe('expanded');
+    expect(draft.interaction?.title).toBe('What branch?');
+    expect(draft.fingerprint).not.toBe(open.fingerprint);
+    expect(draft.interaction?.interactionId).toBe(open.interaction?.interactionId);
+  });
+
+  it('matches the same wrapped preview, editor and editable Other row across Codex repaints', () => {
+    const preview = detectCodexScreen('? 要继续执行吗？\n  • 继续并保留记录\n  • 暂时跳过\n    ▸ 19 tool calls');
+    const raw = '要继续\n  执行吗？\n\n  1. 继续并保留记录\n  2. 暂时跳过\n› 3. Other\n\nenter submit   ⌃] skip   ⇧→ main prompt';
+    const open = detectCodexScreen(raw);
+    const draft = detectCodexScreen(raw.replace('3. Other', '3. test-branch'));
+    expect(preview.interaction?.interactionId).toBeTruthy();
+    expect(open.interaction?.interactionId).toEqual(preview.interaction?.interactionId);
+    expect(draft.interaction?.interactionId).toEqual(open.interaction?.interactionId);
+    expect(draft.fingerprint).not.toBe(open.fingerprint);
+    expect(draft.evidence.join('\n')).toContain('test-branch');
+    expect(detectCodexScreen(raw.replace('暂时跳过', '停止')).interaction?.interactionId).not.toEqual(open.interaction?.interactionId);
+  });
+
+  it('follows the live queue and text editor below previous choices and queued messages', () => {
+    const history = `Question 1/1 (1 unanswered)
+Which option?
+› 1. A
+  2. B
+enter to submit answer
+◦ Working (1s • esc to interrupt)
+• Queued follow-up inputs`;
+    const queue = detectCodexScreen(`${history}
+  ? 2 questions
+    ⇧← to answer
+
+› Ask Codex to do anything
+
+  gpt-5.4 default · /tmp
+  ← for agents · ? for shortcuts`);
+    expect(queue.asyncQuestion?.mode).toBe('collapsed');
+    const text = detectCodexScreen(`${history}
+
+  LCA check: which branch?
+
+  Type your answer
+
+  enter submit   ⌃] skip   ⇧→ main prompt`);
+    expect(text.asyncQuestion?.mode).toBe('expanded');
+    expect(text.interaction?.title).toBe('LCA check: which branch?');
+    expect(text.evidence.join('\n')).not.toContain('Which option?');
+    expect(text.actions).toEqual([]);
+  });
+
+  it('shows the wrapped preview with the queue and ignores wrapped tool output', () => {
+    const preview = `? 要继续执行吗？
+  • 继续
+  • 暂停
+    ▸ 19 tool calls · Sent terminal input · a long
+      command with more output
+  • Working (6s • esc to interrupt)`;
+    const screen = detectCodexScreen(`${preview}
+• Queued follow-up inputs
+  ? 1 question · 7s
+    ⇧← to answer
+› Ask Codex to do anything`);
+    expect(screen.interaction?.context).toEqual(['要继续执行吗？', '• 继续', '• 暂停']);
+    expect(screen.evidence.join('\n')).not.toMatch(/command|Working|Queued follow-up/);
+    expect(detectCodexScreen(preview).interaction?.context).toEqual(screen.interaction?.context);
+  });
+
+  it('keeps command summaries out of the last answer when the active queue is collapsed', () => {
+    const raw = (summary: string) => `? 先测哪个场景？
+  • 重新展开
+  • 输入文字
+    ▸ ${summary}
+• Working (3m 19s • esc to interrupt)
+• Queued follow-up inputs
+  ? 1 question
+    ⇧← to answer
+───────────────
+› Ask Codex to do anything
+───────────────
+  GPT-6.3-Astra persistent · ~/workspace
+  ← for agents · ? for shortcuts`;
+    const baseline = detectCodexScreen(raw('8 tool calls · Called a tool'));
+    expect(baseline.interaction?.context).toEqual(['先测哪个场景？', '• 重新展开', '• 输入文字']);
+    for (const summary of ['Ran 1 command', 'Ran 5 commands', 'Explored 2 files']) {
+      const current = detectCodexScreen(raw(summary));
+      expect(current.interaction?.context).toEqual(baseline.interaction?.context);
+      expect(current.fingerprint).toBe(baseline.fingerprint);
+    }
+  });
+
+  it.each([
+    '? for shortcuts\n  • output\n  • output',
+    '? Current?\n  • A\n  • B\n› Ask Codex to do anything',
+    '? Current?\n  • A\n  • B\n• Working (2s • esc to interrupt)\n• Finished.\n› ',
+    '? Previous?\n  • A\n  • B\nAdditional output\n• Working (4s • esc to interrupt)',
+    '? 1 question\n  ⇧← to answer\n› Previous user message\n• Finished.\n› ',
+    '? 1 question\n  ⇧← to answer\n• Done.\n› ',
+    '? Previous?\n  • Yes\n  • No\n  ▸ 8 tool calls\n› A new message\n• Done.',
+    '? Previous?\n  • Yes\n  • No\n  ▸ 8 tool calls\n• Working (4s • esc to interrupt)\n› Ask Codex to do anything',
+    '  Question?\n  › 1. A\n    2. Other\n  enter submit   ⌃] skip   ⇧→ main prompt\n• Finished.',
+    '? Heading\nunrelated text\n  • A\n  • B',
+    '  Question?\n  › 1. A\n    2. Other\n  enter submit   ⌃] skip   ⇧→ main prompt\n› New message',
+  ])('does not reopen stale transcript prompts or unrelated output: %s', (raw) => {
+    expect(detectCodexScreen(raw).asyncQuestion).toBeUndefined();
+  });
+
   it('recognizes a wrapped persistent command-prefix option', () => {
     const screen = detectCodexScreen(`Would you like to run the following command?
 $ git add -A && FILES=$(git diff --cached --name-only)
