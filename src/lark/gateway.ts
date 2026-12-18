@@ -348,7 +348,12 @@ export class LarkGateway implements RemoteGateway {
           return;
         }
         const issue = source ?? this.newManualIssue();
-        await this.updateCardAfterAction(event.messageId, manualControlCard(event.chatId, result.view, this.signer, issue.snapshotId));
+        const updated = await this.updateCardAfterAction(
+          event.messageId,
+          manualControlCard(event.chatId, result.view, this.signer, issue.snapshotId),
+          source ? () => this.currentManualCard(event, action) === source : undefined,
+        );
+        if (!updated) return;
         this.activateManualCard(event.messageId, event.chatId, result.view, issue);
         return;
       }
@@ -378,20 +383,28 @@ export class LarkGateway implements RemoteGateway {
     }
   }
 
-  private async updateCardAfterAction(messageId: string, card: object): Promise<void> {
-    const retryDelays = [0, 300, 800, 1_600];
-    let lastError: unknown;
-    for (const delay of retryDelays) {
-      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+  // Retry only the already-rendered card. The terminal action has run once.
+  // A retired remote must not regain controls while an edit is backing off.
+  private async updateCardAfterAction(
+    messageId: string,
+    card: object,
+    stillCurrent?: () => boolean,
+  ): Promise<boolean> {
+    const retryDelays = [300, 800, 1_600];
+    for (let attempt = 0; ; attempt++) {
+      if (stillCurrent?.() === false) return false;
       try {
         await this.channel.updateCard(messageId, card);
-        return;
       } catch (error) {
-        lastError = error;
-        if (!cardActionLocked(error)) throw error;
+        if (stillCurrent?.() === false) return false;
+        const delay = retryDelays[attempt];
+        if (delay === undefined || !cardActionLocked(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
       }
+      if (attempt > 0) console.info(`[lca] card update recovered after lock: message=${messageId} retries=${attempt}`);
+      return true;
     }
-    throw lastError;
   }
 
   private async markExpiredCard(event: CardActionEvent): Promise<void> {
@@ -642,12 +655,20 @@ function requestSession(request: StartSessionRequest): Pick<ManagedSession, 'id'
   return { id: request.sessionId, agent: request.agent, cwd: request.cwd };
 }
 
-function cardActionLocked(error: unknown): boolean {
-  if (typeof error === 'string') return /card action is lock/i.test(error);
-  if (error instanceof Error && /card action is lock/i.test(error.message)) return true;
-  if (!error || typeof error !== 'object') return false;
-  const record = error as Record<string, unknown>;
-  return ['message', 'msg', 'cause'].some((key) => cardActionLocked(record[key]));
+function cardResponseData(error: unknown): Record<string, unknown> | undefined {
+  const response = error && typeof error === 'object' ? (error as Record<string, unknown>).response : undefined;
+  const data = response && typeof response === 'object' ? (response as Record<string, unknown>).data : undefined;
+  return data && typeof data === 'object' ? data as Record<string, unknown> : undefined;
+}
+
+function cardActionLocked(error: unknown, seen = new Set<object>()): boolean {
+  if (typeof error === 'string') return /\bcard action is lock(?:ed)?\b/i.test(error);
+  if (!error || typeof error !== 'object' || seen.has(error)) return false;
+  seen.add(error);
+  // Feishu also uses 230099 / 11310 for invalid cards. Only the lock message
+  // indicates a retryable error, and HTTP 400 may hide it in response.data.msg.
+  const { message, msg, cause } = error as Record<string, unknown>;
+  return [message, msg, cardResponseData(error)?.msg, cause].some((part) => cardActionLocked(part, seen));
 }
 
 function progressToast(action: SignedAction): string {
@@ -671,9 +692,7 @@ function inFlightToast(action: SignedAction): string {
 }
 
 function cardErrorDetail(error: unknown): string {
-  const response = error && typeof error === 'object' ? (error as Record<string, unknown>).response : undefined;
-  const data = response && typeof response === 'object' ? (response as Record<string, unknown>).data : undefined;
-  const record = data && typeof data === 'object' ? data as Record<string, unknown> : undefined;
+  const record = cardResponseData(error);
   const code = typeof record?.code === 'number' || typeof record?.code === 'string' ? String(record.code) : undefined;
   const message = typeof record?.msg === 'string'
     ? record.msg

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CardActionEvent, NormalizedMessage } from '@larksuite/channel';
 import type { LarkActionResult, LarkGatewayHandler } from '../../src/lark/gateway.js';
 import type { SignedAction } from '../../src/lark/action-signing.js';
@@ -655,6 +655,127 @@ Enter to select · ↑/↓ to navigate · Esc to cancel`);
     };
     return { gateway, view, listener, onAction, send, click };
   }
+
+  describe('card update lock', () => {
+    function patchError(reason = 'card action is lock') {
+      return Object.assign(new Error('Request failed with status code 400'), {
+        response: { status: 400, data: {
+          code: 230099, msg: `Failed to create card content, ext=ErrCode: 11310; ErrMsg: ${reason}; `,
+        } },
+      });
+    }
+
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it.each(['down', 'type'])('retries only the card update after %s, preserving the new controls', async (action) => {
+      const raw = 'Which one?\n\n› 1. First\n  2. Second\n  3. Other\n\nenter submit   ⌃] skip   ⇧→ main prompt';
+      const h = await manualBridge(raw);
+      const card = await h.send('om_lock');
+      const unfocused = raw.replace('› 1.', '  1.');
+      const output = action === 'down'
+        ? unfocused.replace('  2. Second', '› 2. Second')
+        : unfocused.replace('  3. Other', '› 3. sample');
+      const screen = { ...detectCodexScreen(output), questionId: h.view.screen.questionId };
+      h.onAction.mockResolvedValueOnce({ type: 'manual', content: 'ok', view: { ...h.view, screen, output } });
+      mocks.updateCard.mockRejectedValueOnce(patchError());
+      const name = JSON.stringify(card).match(/"name":"(type_[a-f0-9]+)"/)?.[1];
+      const click = () => action === 'down' ? h.click('om_lock', card, '↓') : h.listener({
+        messageId: 'om_lock', chatId: 'oc_1', operator: { openId: 'ou_1' },
+        action: { tag: 'button', name, formValue: { manual_text: 'sample' } },
+      });
+      expect(await click()).toMatchObject({ toast: { type: 'success' } });
+      await vi.advanceTimersByTimeAsync(299);
+      expect(mocks.updateCard).toHaveBeenCalledTimes(1);
+      expect(await click()).toMatchObject({ toast: { type: 'warning' } });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mocks.updateCard).toHaveBeenCalledTimes(2);
+      expect(mocks.updateCard.mock.calls[1]).toEqual(mocks.updateCard.mock.calls[0]);
+      expect(mocks.send).toHaveBeenCalledTimes(1);
+      expect(await click()).toMatchObject({ toast: { type: 'warning' } });
+      expect(h.onAction).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.objectContaining({ action }));
+      const refreshed = (mocks.updateCard.mock.calls[1] as unknown as [string, object])[1];
+      expect(await h.click('om_lock', refreshed, 'Enter')).toMatchObject({ toast: { type: 'success' } });
+    });
+
+    it('limits a persistent wrapped lock to four updates and one recovery message', async () => {
+      const h = await manualBridge();
+      const card = await h.send('om_lock');
+      mocks.updateCard.mockRejectedValue(new Error('Update failed', { cause: patchError() }));
+      await h.click('om_lock', card, '↓');
+      for (const [index, delay] of [300, 800, 1_600].entries()) {
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(mocks.updateCard).toHaveBeenCalledTimes(index + 1);
+        expect(mocks.send).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      await vi.runAllTimersAsync();
+      expect(mocks.updateCard).toHaveBeenCalledTimes(4);
+      expect(h.onAction).toHaveBeenCalledTimes(1);
+      expect(mocks.send).toHaveBeenCalledTimes(2);
+      expect(mocks.send).toHaveBeenLastCalledWith('oc_1', { text: expect.stringContaining('/manual') });
+    });
+
+    it('does not retry a different 230099 / 11310 error', async () => {
+      const h = await manualBridge();
+      const card = await h.send('om_bad');
+      const error = patchError('element exceeds the limit');
+      mocks.updateCard.mockRejectedValueOnce(Object.assign(error, { cause: error }));
+      await h.click('om_bad', card, '↓');
+      await vi.runAllTimersAsync();
+      expect(mocks.updateCard).toHaveBeenCalledTimes(1);
+      expect(mocks.send).toHaveBeenLastCalledWith('oc_1', { text: expect.stringContaining('/manual') });
+    });
+
+    it('also retries a session close confirmation without re-running the request', async () => {
+      const h = await manualBridge();
+      const { session } = h.view;
+      await h.gateway.sendSessionPicker('oc_1', [session], session.id);
+      const card = (mocks.send.mock.calls[0] as unknown as [string, { card: object }])[1].card;
+      h.onAction.mockResolvedValueOnce({
+        type: 'session-picker', content: 'confirm', sessions: [session], confirmingStopSessionId: session.id,
+      });
+      mocks.updateCard.mockRejectedValueOnce(patchError());
+      await h.click('om_sessions', card, '关闭');
+      await vi.runAllTimersAsync();
+      expect(mocks.updateCard).toHaveBeenCalledTimes(2);
+      expect(mocks.updateCard.mock.calls[1]).toEqual(mocks.updateCard.mock.calls[0]);
+      expect(h.onAction).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.objectContaining({ kind: 'session-stop' }));
+      expect(mocks.send).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['withdrawn', 'replaced'])('stops retrying if the remote is %s during backoff', async (reason) => {
+      const h = await manualBridge();
+      const old = await h.send('om_old');
+      mocks.updateCard.mockRejectedValueOnce(new Error('card action is lock'));
+      await h.click('om_old', old, '↓');
+      await vi.advanceTimersByTimeAsync(100);
+      if (reason === 'withdrawn') h.gateway.syncManualQuestion('oc_1', h.view.session.id, undefined);
+      else await h.send('om_new');
+      await vi.runAllTimersAsync();
+      // One locked edit, then only the edit removing the controls from the old card.
+      expect(mocks.updateCard).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(mocks.updateCard.mock.calls[1])).not.toContain('输入并提交');
+      expect(await h.click('om_old', old, 'Enter')).toMatchObject({ toast: { type: 'warning' } });
+      expect(h.onAction).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(mocks.send.mock.calls)).not.toContain('遥控卡更新失败');
+    });
+
+    it('ignores an in-flight edit that fails after its remote was replaced', async () => {
+      const h = await manualBridge();
+      const card = await h.send('om_old');
+      let fail!: (error: Error) => void;
+      mocks.updateCard.mockImplementationOnce(() => new Promise<undefined>((_, reject) => { fail = reject; }));
+      await h.click('om_old', card, '↓');
+      await vi.advanceTimersByTimeAsync(0);
+      const current = await h.send('om_current');
+      fail(new Error('message cannot update'));
+      await vi.runAllTimersAsync();
+      expect(mocks.updateCard).toHaveBeenCalledTimes(2);
+      expect(mocks.send).toHaveBeenCalledTimes(2);
+      expect(await h.click('om_current', current, 'Enter')).toMatchObject({ toast: { type: 'success' } });
+    });
+  });
 
   it.each([false, true])('retires signed question cards and reports a cancelled submit when withdrawn=%s', async (withdrawn) => {
     const { AssistantDaemon } = await import('../../src/daemon/server.js');
