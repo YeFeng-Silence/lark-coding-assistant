@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import { parseCodexAsyncQuestion } from './codex-async-question.js';
 import { normalizeScreen, stripAnsi } from './normalize.js';
 import { CLAUDE_DIALECT, CODEX_DIALECT, TRAE_DIALECT } from './dialects.js';
-import type { ChoiceInteractionKind, ChoiceRisk, ScreenAction, TerminalDialect } from './interaction-types.js';
+import type { AsyncQuestion, ChoiceInteractionKind, ChoiceRisk, ScreenAction, TerminalDialect } from './interaction-types.js';
 
 export type { ChoiceInteraction, ChoiceInteractionKind, ChoiceRisk, ScreenAction, SelectionSemantics } from './interaction-types.js';
 
@@ -14,6 +15,11 @@ export interface ScreenDetection {
   evidence: string[];
   actions: ScreenAction[];
   interaction?: import('./interaction-types.js').ChoiceInteraction;
+  asyncQuestion?: AsyncQuestion;
+  /** Set by the daemon for one continuous occurrence of a detected question. */
+  questionId?: string;
+  /** Visible main input prompt, independent of its text and cursor. */
+  composerMarker?: string;
   hasDraftInput: boolean;
   /** False when the screen is a known non-task overlay that should not trigger an automatic manual-control card. */
   autoManual?: boolean;
@@ -25,6 +31,7 @@ export function detectCodexScreen(raw: string, paneAlive = true, cursor?: { x: n
     brandEvidence: 'codex',
     failurePattern: /fatal error|panicked at|segmentation fault|codex exited/i,
     dialect: CODEX_DIALECT,
+    parseAsyncQuestion: parseCodexAsyncQuestion,
   }, cursor);
 }
 
@@ -51,6 +58,7 @@ interface AgentScreenOptions {
   brandEvidence: string;
   failurePattern: RegExp;
   dialect: TerminalDialect;
+  parseAsyncQuestion?(lines: string[]): Omit<ScreenDetection, 'normalized' | 'hasDraftInput'> | undefined;
 }
 
 function detectAgentScreen(
@@ -70,7 +78,13 @@ function detectAgentScreen(
     return result('failed', 0.95, normalized, fingerprint, matching(bottom, /fatal|panic|exited/i));
   }
 
-  const choice = parseChoiceInteraction(lines.slice(-60), options.dialect);
+  // The current asynchronous editor may sit below a completed structured choice.
+  // In particular, a free-text question has no focus marker to hide that old choice.
+  const interactionLines = lines.slice(-60);
+  const asyncQuestion = options.parseAsyncQuestion?.(interactionLines);
+  if (asyncQuestion) return { ...asyncQuestion, normalized, hasDraftInput: false };
+
+  const choice = parseChoiceInteraction(interactionLines, options.dialect);
   if (choice) {
     const choiceFingerprint = choice.interaction?.interactionId
       ?? createHash('sha256').update(choice.evidence.join('\n')).digest('hex');
@@ -82,22 +96,32 @@ function detectAgentScreen(
 
   const activeRunningPattern = /(?:model:\s+loading|esc to interrupt|running\s+.+?hooks?|^\s*[•◦◆◇◈✦✻▍]?\s*(?:working|thinking|executing)(?:…|\s*\(|$))/i;
   const activeRunningEvidence = matching(bottom, activeRunningPattern);
-  if (activeRunningEvidence.length > 0) return result('running', 0.85, normalized, fingerprint, activeRunningEvidence);
+  const lastPromptIndex = lastMatchingIndex(bottom, /^\s*[›>❯]\s?/);
+  const lastPrompt = lastPromptIndex >= bottom.length - 4 ? bottom[lastPromptIndex] : undefined;
+  // An incomplete menu may have the same chevron as a composer, but Enter
+  // would activate an option. Keep the usual screen classification for /tail.
+  const menu = lastPrompt && choiceOptionStart(lastPrompt)
+    && bottom.some((row, index) => index !== lastPromptIndex && choiceOptionStart(row));
+  const composerMarker = menu ? undefined : lastPrompt?.match(/^\s*([›>❯])(?:\s|$)/)?.[1];
+  if (activeRunningEvidence.length > 0) {
+    const running = result('running', 0.85, normalized, fingerprint, activeRunningEvidence);
+    if (composerMarker && lastPromptIndex > lastMatchingIndex(bottom, activeRunningPattern)) {
+      running.composerMarker = composerMarker;
+    }
+    return running;
+  }
 
   const runningPattern = /(?:waiting for)/i;
   const runningEvidence = matching(bottom, runningPattern);
   const lastRunningIndex = lastMatchingIndex(bottom, runningPattern);
-  const lastPromptIndex = lastMatchingIndex(bottom, /^\s*[›>❯]\s?/);
   if (lastRunningIndex > lastPromptIndex) return result('running', 0.75, normalized, fingerprint, runningEvidence);
-  const promptLines = bottom.slice(-4).filter((line) => /^\s*[›>❯]\s?/.test(line));
-  if (promptLines.length > 0) {
-    const last = promptLines.at(-1) ?? '';
-    const content = last.replace(/^\s*[›>❯]\s?/, '').trim();
+  if (lastPrompt) {
+    const content = lastPrompt.replace(/^\s*[›>❯]\s?/, '').trim();
     const rawPrompt = raw.split('\n').filter((line) => /^\s*[›>❯]\s?/.test(stripAnsi(line))).at(-1) ?? '';
     const draft = content.length > 0
       && !promptContentIsDim(rawPrompt)
       && !cursorIsAtPromptStart(rawPrompt, cursor?.x);
-    return { ...result('idle', 0.8, normalized, fingerprint, [last]), hasDraftInput: draft };
+    return { ...result('idle', 0.8, normalized, fingerprint, [lastPrompt]), composerMarker, hasDraftInput: draft };
   }
 
   if (runningEvidence.length > 0) return result('running', 0.75, normalized, fingerprint, runningEvidence);

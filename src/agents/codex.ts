@@ -9,6 +9,11 @@ export const codexAdapter: AgentAdapter = {
   groupOrder: 10,
   binary: (config) => config.agentBinaries.codex,
   versionArgs: ['--version'],
+  questionShortcuts: [
+    { action: 'shift-left', label: '展开问题 Shift+←', expandedLabel: '下一题 Shift+←', reveal: true },
+    { action: 'alt-up', label: '备用 Alt+↑', reveal: true },
+    { action: 'shift-right', label: '返回 Shift+→' },
+  ],
   buildLaunchArgs: ({ resume, stopHookCommand }) => [
     ...codexStyleStopHookArgs(stopHookCommand),
     ...resumeArgs(resume),

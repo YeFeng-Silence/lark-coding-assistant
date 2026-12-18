@@ -53,6 +53,29 @@ describe('ActionSigner', () => {
     expect(signer.verify(stop, 'oc_1')).toBeUndefined();
   });
 
+  it.each(['codex', 'claude', 'traex'] as const)('keeps only signed question occurrences usable for %s', (agent) => {
+    let now = 1000;
+    const signer = new ActionSigner('secret', () => now);
+    const base = {
+      kind: 'manual' as const, manualMode: 'fallback' as const, agent,
+      sessionId: 'assistant', paneId: '%1', fingerprint: 'snapshot', action: 'enter', chatId: 'oc_1',
+    };
+    const ordinary = signer.sign(base);
+    const pending = signer.sign({ ...base, interactionKind: 'question', questionId: 'original' });
+    const other = signer.sign({ ...base, interactionKind: 'question' });
+    expect(signer.verify({ ...pending, questionId: 'new' })).toBeUndefined();
+    expect(signer.verify({ ...pending, questionId: undefined })).toBeUndefined();
+    expect(signer.verify({ ...other, questionId: 'original' })).toBeUndefined();
+    now += 24 * 60 * 60_000;
+    expect(signer.verify(ordinary)).toBeUndefined();
+    expect(signer.verify(other)).toBeUndefined();
+    expect(signer.verify({ ...ordinary, interactionKind: 'question' })).toBeUndefined();
+    expect(signer.verify({ ...pending, action: 'ctrl-c' })).toBeUndefined();
+    expect(signer.verify(pending, 'oc_other')).toBeUndefined();
+    expect(signer.verify(pending, 'oc_1')).toEqual(pending);
+    expect(signer.verify(pending, 'oc_1')).toBeUndefined();
+  });
+
   it('rejects a forwarded card without consuming its nonce', () => {
     const signer = new ActionSigner('secret', () => 1000);
     const action = signer.sign({ kind: 'choice', interactionKind: 'approval', agent: 'codex', action: '1', paneId: '%1', fingerprint: 'abc', chatId: 'oc_owner' });

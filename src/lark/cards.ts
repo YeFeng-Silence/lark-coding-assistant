@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ScreenDetection } from '../screen/detector.js';
 import type { ManagedSession } from '../core/model.js';
 import type { SessionCreateView } from '../workspace/session-create.js';
@@ -191,16 +192,54 @@ export const MANUAL_TEXT_FIELD = 'manual_text';
 export const MANUAL_TYPE_ACTION = 'type';
 export const MANUAL_SUBMIT_ACTION = 'submit';
 
+export function manualTarget(session: ManagedSession, screen: ScreenDetection) {
+  const questionId = !session.startupRecovery && screen.state === 'input' && screen.interaction?.kind === 'question'
+    ? screen.questionId : undefined;
+  // A manual Enter commits the focused row. A semantic choice, in contrast,
+  // names its target and can safely navigate to it from a different row.
+  const fingerprint = questionId
+    ? createHash('sha256').update(JSON.stringify([
+      questionId,
+      screen.asyncQuestion?.mode === 'collapsed' ? 'collapsed' : screen.interaction?.revision ?? screen.fingerprint,
+      screen.actions.find((row) => row.focused)?.id,
+    ])).digest('hex')
+    : screen.fingerprint;
+  return { fingerprint, questionId, interactionKind: questionId ? 'question' as const : undefined };
+}
+
+export function manualFormName(action: string, target: ReturnType<typeof manualTarget>): string {
+  // Form callbacks only contain a field name. Never resolve a delayed answer
+  // against the mapping for a different question on the same updated card.
+  return target.interactionKind ? `${action}_${target.fingerprint.slice(0, 24)}` : action;
+}
+
+function manualStatus(view: ManualControlView): string {
+  switch (view.state) {
+    case 'recovered': return '✅ 已恢复结构化识别，请使用新发送的语义化操作卡。';
+    case 'exited': return '✅ 已退出手动遥控模式，本地 Agent 和 tmux 仍在运行。';
+    case 'stale': return '⚠️ 终端画面已变化，旧操作未执行。请确认最新画面后重试。';
+    case 'error': return `⚠️ ${escapeMarkdown(view.notice ?? '手动操作失败，请确认最新画面。')}`;
+  }
+  switch (view.screen.asyncQuestion?.mode) {
+    case 'collapsed': return '请先展开待答问题，再选择或输入答案。';
+    case 'expanded': return '用 ↑ ↓ 选择后按 Enter，或直接输入答案并提交。此卡仅在原题待答期间有效。';
+  }
+  return view.mode === 'explicit'
+    ? '⚠️ 已锁定手动遥控。即使恢复结构化识别，也会继续由你直接操作终端。'
+    : '⚠️ 当前为手动遥控模式，所有操作都不会进行语义安全判断。';
+}
+
 export function manualControlCard(
   chatId: string,
   view: ManualControlView,
   signer: ActionSigner,
+  snapshotId?: string,
 ): object {
   if (view.session.startupRecovery?.phase === 'interrupted') {
     const recovery = view.session.startupRecovery;
     const action = (value: string) => signer.sign({ kind: 'manual', manualMode: 'fallback', sessionId: view.session.id,
       agent: view.session.agent, paneId: view.session.paneId, fingerprint: String(view.session.updatedAt),
-      action: value, chatId }, 24 * 60 * 60_000);
+      action: value, chatId, snapshotId }, 24 * 60 * 60_000);
     return cardElements(`${view.session.id} · 启动中断`, [
       { tag: 'markdown', content: `进程已退出，创建记录已保留。\n退出码：${recovery.exitStatus ?? '未知'}` },
       ...(view.notice ? [{ tag: 'markdown', content: escapeMarkdown(view.notice) }] : []),
@@ -214,29 +253,21 @@ export function manualControlCard(
   }
   const state = view.state ?? 'active';
   const mode = view.mode ?? 'fallback';
-  const agentName = getAgentAdapter(view.session.agent).displayName;
-  const fingerprint = view.screen.fingerprint;
+  const adapter = getAgentAdapter(view.session.agent);
+  const agentName = adapter.displayName;
+  const target = manualTarget(view.session, view.screen);
+  const asyncQuestion = view.screen.asyncQuestion;
   const sign = (action: string): SignedAction => signer.sign({
     kind: 'manual',
     sessionId: view.session.id,
+    snapshotId,
     manualMode: mode,
     agent: view.session.agent,
     action,
     paneId: view.session.paneId,
-    fingerprint,
+    ...target,
     chatId,
   }, 10 * 60_000);
-  const status = state === 'recovered'
-    ? '✅ 已恢复结构化识别，请使用新发送的语义化操作卡。'
-    : state === 'exited'
-      ? '✅ 已退出手动遥控模式，本地 Agent 和 tmux 仍在运行。'
-      : state === 'stale'
-        ? '⚠️ 终端画面已变化，旧操作未执行；请确认最新画面后重试。'
-        : state === 'error'
-          ? `⚠️ ${escapeMarkdown(view.notice ?? '手动操作失败，请确认最新画面。')}`
-          : mode === 'explicit'
-            ? '⚠️ 已锁定手动遥控；即使恢复结构化识别，也会继续由你直接操作终端。'
-            : '⚠️ 当前为手动遥控模式，所有操作都不会进行语义安全判断。';
   const metadata = [
     `**Session**  \`${escapeInlineCode(view.session.id)}\`  ·  **Agent**  ${escapeMarkdown(agentName)}`,
     `**状态**  \`${view.screen.state}\`  ·  **采集时间**  ${formatHandledAt(view.capturedAt)}`,
@@ -245,7 +276,7 @@ export function manualControlCard(
     view.notice && state !== 'error' ? escapeMarkdown(view.notice) : undefined,
   ].filter(Boolean).join('\n');
   const elements: object[] = [
-    { tag: 'markdown', content: status },
+    { tag: 'markdown', content: manualStatus(view) },
     { tag: 'markdown', content: metadata },
     { tag: 'markdown', content: `\`\`\`text\n${escapeFence(view.output).slice(-5000)}\n\`\`\`` },
   ];
@@ -256,14 +287,26 @@ export function manualControlCard(
     elements.push(buttonRow([
       actionButton('连接并继续', 'primary', signer.sign({
         kind: 'session', agent: view.session.agent, action: view.session.id, paneId: view.session.paneId,
-        fingerprint: String(view.session.updatedAt), chatId,
+        fingerprint: String(view.session.updatedAt), chatId, sessionId: view.session.id, snapshotId,
       })),
       actionButton('取消创建', 'danger', signer.sign({
         kind: 'resume-picker', sessionId: view.session.id, agent: view.session.agent,
-        action: 'cancel', paneId: view.session.paneId, fingerprint, chatId,
+        action: 'cancel', paneId: view.session.paneId, fingerprint: target.fingerprint, chatId, snapshotId,
       })),
     ]));
     return cardElements(`${view.session.id} · ${agentName} 等待连接`, elements, 'orange');
+  }
+  if (adapter.questionShortcuts?.length && !view.session.startupRecovery) {
+    elements.push(manualButtonRow(adapter.questionShortcuts.map(({ action, label, expandedLabel }, index) =>
+      manualButton(asyncQuestion?.mode === 'expanded' && expandedLabel ? expandedLabel : label,
+        sign(action), index === 0 ? 'primary' : 'default'))));
+  }
+  if (asyncQuestion?.mode === 'collapsed' && !view.session.startupRecovery) {
+    elements.push(manualButtonRow([manualButton('↖ 刷新', sign('refresh')), manualButton('结束遥控', sign('exit'))]));
+    return cardElements(`${view.session.id} · ${agentName} 待答问题`, elements, 'orange');
+  }
+  if (asyncQuestion?.mode === 'expanded' && !view.session.startupRecovery) {
+    elements.push(manualButtonRow([manualButton('向上翻页', sign('page-up')), manualButton('向下翻页', sign('page-down'))]));
   }
   elements.push(
     manualButtonRow([
@@ -288,8 +331,8 @@ export function manualControlCard(
           auto_resize: true, max_rows: 4, max_length: 1000, width: 'fill',
           placeholder: { tag: 'plain_text', content: '输入要发送到当前终端的文本' },
         },
-        manualFormButton('仅输入', MANUAL_TYPE_ACTION),
-        manualFormButton('输入并提交', MANUAL_SUBMIT_ACTION, 'primary'),
+        manualFormButton('仅输入', manualFormName(MANUAL_TYPE_ACTION, target)),
+        manualFormButton('输入并提交', manualFormName(MANUAL_SUBMIT_ACTION, target), 'primary'),
       ],
     },
     manualButtonRow([
@@ -301,7 +344,15 @@ export function manualControlCard(
   if (view.session.startupRecovery) {
     elements.push(manualButtonRow([manualButton('取消创建', sign('cancel-create'), 'danger')]));
   }
-  return cardElements(`${view.session.id} · ${agentName} 手动遥控`, elements, 'orange');
+  return cardElements(`${view.session.id} · ${agentName} ${asyncQuestion ? '待答问题' : '手动遥控'}`, elements, 'orange');
+}
+
+export function supersededManualCard(questionEnded = false): object {
+  return cardElements('手动遥控卡已失效', [{
+    tag: 'markdown', content: questionEnded
+      ? '原问题已结束、已切换或无法再确认。请使用最新卡片，或发送 `/manual` 查看当前终端。'
+      : '请使用最新的遥控卡。也可以发送 `/manual` 获取当前终端画面。',
+  }], 'grey');
 }
 
 function manualButton(label: string, value: SignedAction, type = 'default'): object {
@@ -853,7 +904,7 @@ export function handledActionCard(
 export function expiredActionCard(): object {
   return cardElements('卡片已失效', [{
     tag: 'markdown',
-    content: '⚠️ 此卡片或按钮已过期、已处理，或 bridge daemon 已重启。\n\n请重新发送对应命令获取最新卡片；Session 相关操作可发送 `/sessions`。',
+    content: '⚠️ 此卡片或按钮已过期、已处理，或 bridge daemon 已重启。\n\n请重新发送对应命令获取最新卡片。终端操作可发送 `/manual`，Session 相关操作可发送 `/sessions`。',
   }], 'grey');
 }
 

@@ -176,9 +176,9 @@ lca attach web
 - `/use <name>`：用文本命令切换 session。
 - `/tail [20-300]`：返回当前 session 最近的终端输出，默认 80 行。
 - `/manual`：打开当前 active session 的手动终端遥控卡。
-- `/key up|down|left|right|enter|esc|tab|space|backspace|ctrl-c`：向当前终端发送一个手动按键。
+- `/key up|down|left|right|enter|esc|tab|space|backspace|ctrl-c|shift-left|shift-right|alt-up|page-up|page-down`：向当前终端发送一个手动按键。
 - `/type <文本>`：向当前终端输入文本但不提交。
-- `/submit <文本>`：向当前终端输入文本并按一次 Enter。
+- `/submit <文本>`：向当前终端粘贴文本，确认输入位置后按一次 Enter。
 - `/status`：显示 daemon 版本、更新状态，以及当前 session、agent、tmux pane、画面状态和工作目录。
 - `/update`：检查并升级到 npm 最新稳定版，成功后自动重启 daemon，并通知结果。
 - `/restart`：只重启 daemon，保留现有 agent 和 tmux session。
@@ -229,9 +229,31 @@ lca daemon restart
 
 每次卡片操作都会校验 owner、active session、pane、画面指纹、签名和 nonce。选择画面不因等待时间失效；画面、pane、Agent 或 active session 改变后旧卡立即失效。停止与 session 选择卡使用短时有效期。
 
+### 待答问题遥控卡
+
+自动推送和 `/manual` 获取的待答问题卡都复用手动遥控卡。只要还能确认原题待答，按键和文字提交就不受普通遥控卡 10 分钟时限的影响。这条规则适用于能识别出具体问题的 Agent，启动恢复和普通终端遥控仍沿用各自的时限。
+
+LCA 轮询当前终端，并在操作前再次读取画面。每次连续出现的问题都绑定到当前飞书聊天、Session、Agent 和 tmux pane。题干、固定选项和可见题号用来核对原题。选中项或草稿变化时，旧操作会被拦截，核对刷新后的画面即可继续。
+
+问题被回答、撤下、换成另一题或不再能识别时，服务端会禁用原卡并尝试移除按钮和输入框。刷新不能恢复已失效的卡。即使后来再次出现相同题目，也要使用新卡。漏看通知时，发送 `/manual` 即可查看当前仍在等待的题。
+
+### Codex 运行中的提问
+
+Codex 可以一边提问一边执行。LCA 在识别到异步提问的当次轮询中通知飞书。对连续待答的同一题，最多自动尝试展开一次、成功推送一次。收起再展开、后台输出和倒计时变化都不会重复推送。收起后如果只能看到题数，LCA 会保留已知的题目信息，展开后再核对。收起时不能直接提交答案。
+
+- 问题收起时，点「展开问题 Shift+←」或「备用 Alt+↑」。也可以发送 `/key shift-left` 或 `/key alt-up`。
+- 展开后，用 ↑ ↓ 选中答案，再按 Enter。自定义答案用「输入并提交」。多题可用 Shift+← 切到下一题，Shift+→ 返回上一题或主输入框。
+- 切换到另一题后，请使用该题的新卡。Codex 已经清掉的问题无法通过 `/manual` 找回。
+
 ## 手动遥控兜底
 
-当 active pane 稳定 3 秒、状态为 `input` 或 `unknown`，但无法生成高置信度操作卡时，会自动发送手动遥控卡；也可使用 `/manual` 主动打开。它支持方向键、Enter、Esc、Tab、Space、Ctrl+C、仅输入、输入并提交和刷新。除刷新外，每次操作都会校验 owner、session、pane 与画面指纹；它不判断按键业务安全性，请先确认画面。退出手动模式只禁用卡片，不停止 Agent。
+同一个飞书聊天中的同一个 Session 只保留最新一张手动遥控卡。主动发送 `/manual` 或自动推送新遥控卡成功后，旧卡的按键、刷新和文字提交都会失效。即使旧卡仍显示按钮，服务端也会拦截操作。新卡发送失败时，上一张卡仍可按原条件使用。重启 daemon 后请重新发送 `/manual`。
+
+当 active pane 稳定 3 秒、状态为 `input` 或 `unknown`，但无法生成高置信度操作卡时，会自动发送手动遥控卡。也可使用 `/manual` 主动打开。它支持方向键、Enter、Esc、Tab、Space、Ctrl+C、仅输入、输入并提交和刷新。除刷新外，每次操作都会校验 owner、session、pane 与画面指纹。它不判断按键的业务含义，请先确认画面。退出手动模式只禁用卡片，不停止 Agent。
+
+所有 Agent 的「输入并提交」和 `/submit` 都会在粘贴前检查一次输入位置，粘贴后等待 300 毫秒，在发送 Enter 前再检查一次。问题收起、换题、会话切换、遥控卡被替换或无法确认原输入位置时，LCA 会取消自动回车并提示你核对。正常编辑草稿和后台输出不影响对同一问题的识别。
+
+看到“已粘贴文字，未发送 Enter”时，请先展开问题或使用 `/manual` 查看当前内容。若答案已经在输入框中，确认无误后直接按 Enter 即可。LCA 不会自动清空或重发已粘贴的文字。
 
 Agent 正在交互、本地输入框有草稿或画面未知时，普通消息会进入最多 100 条的内存 FIFO；恢复安全输入后顺序发送。daemon 重启、`/detach`、切换或停止 session 时队列清空。
 

@@ -1,6 +1,6 @@
 {
   "name": "lark-coding-assistant",
-  "version": "0.2.17",
+  "version": "0.2.18",
   "description": "Control local coding-agent CLI sessions from Feishu or Lark",
   "type": "module",
   "bin": {
